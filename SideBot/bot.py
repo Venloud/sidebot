@@ -11,7 +11,8 @@ import sys
 import threading
 import traceback
 import unicodedata
-from datetime import datetime
+import time
+from datetime import datetime, timedelta, timezone
 from flask import Flask, jsonify, redirect, render_template_string, request, Response, session, url_for
 import functools
 sys.stdout.reconfigure(encoding='utf-8')
@@ -20,8 +21,6 @@ from dotenv import load_dotenv
 # Load environment variables
 load_dotenv()   # Replit Secrets take precedence; .env is a local fallback only
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
-TWITCH_CLIENT_ID = os.getenv("TWITCH_CLIENT_ID")
-TWITCH_CLIENT_SECRET = os.getenv("TWITCH_CLIENT_SECRET")
 
 # ── Invite link ────────────────────────────────────────────────
 CLIENT_ID = "1312104099252011150"
@@ -55,21 +54,86 @@ intents.message_content = True
 intents.members = True
 intents.presences = True
 
+TEXT_PREFIXES = ("!", "509 ", "side bot ", "sidebot ", "bobot ", "bot ")
+
+
 def sidebot_command_prefix(bot_instance, message):
     """Recognize SideBot text prefixes regardless of capitalization."""
-    prefixes = ("!", "509 ", "side bot ", "sidebot ", "bobot ", "bot ")
     content = message.content
     # Return the exact spelling typed so nextcord's prefix check still matches.
-    matched = [content[:len(prefix)] for prefix in prefixes
-               if content[:len(prefix)].casefold() == prefix.casefold()]
-    return commands.when_mentioned(bot_instance, message) + matched + list(prefixes)
+    matched = [content[:len(prefix)] for prefix in TEXT_PREFIXES
+               if content[:len(prefix)].casefold() == prefix]
+    return commands.when_mentioned(bot_instance, message) + matched + list(TEXT_PREFIXES)
 
 
 bot = commands.Bot(
     command_prefix=sidebot_command_prefix,
     case_insensitive=True,
     intents=intents,
+    help_command=None,
+    # AI replies and member-written text must never be able to ping everyone.
+    allowed_mentions=nextcord.AllowedMentions(everyone=False, roles=False, users=True, replied_user=True),
 )
+
+# ── Server scope and channel lookup ────────────────────────────
+HOME_GUILD_ID = os.getenv("HOME_GUILD_ID", "").strip()
+
+
+def is_home_guild(guild):
+    """True only for The 509.
+
+    The welcome guide, #welcome wipe, channel topics and shared resource links
+    belong to The 509. Other servers that invite SideBot must not be edited.
+    """
+    if guild is None:
+        return False
+    if HOME_GUILD_ID:
+        return str(guild.id) == HOME_GUILD_ID
+    return re.search(r"(?<!\d)509(?!\d)", guild.name or "") is not None
+
+
+def channel_key(name):
+    """Compare channel names ignoring emoji, separators and fancy fonts."""
+    plain = unicodedata.normalize("NFKD", name or "").casefold()
+    return re.sub(r"[^a-z0-9]+", "", plain)
+
+
+def find_text_channel(guild, *names):
+    """Find a text channel by exact name first, then ignoring decoration."""
+    if guild is None:
+        return None
+    for name in names:
+        exact = nextcord.utils.get(guild.text_channels, name=name)
+        if exact:
+            return exact
+    for name in names:
+        wanted = channel_key(name)
+        for channel in guild.text_channels:
+            if channel_key(channel.name) == wanted:
+                return channel
+    return None
+
+
+# nextcord 3.2 raises TypeError for every BucketType cooldown, so use plain functions.
+def per_user(message):
+    return message.author.id
+
+
+def per_guild(message):
+    return message.guild.id if message.guild else message.author.id
+
+
+def resilient(func):
+    """Keep a background loop alive: nextcord stops a loop forever on an unhandled error."""
+    @functools.wraps(func)
+    async def wrapper(*args, **kwargs):
+        try:
+            return await func(*args, **kwargs)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            print(f"[loop] {func.__name__} failed, will retry next cycle:\n{traceback.format_exc()}")
+    return wrapper
 
 bot.tiktok_usernames = set()
 bot.twitch_usernames = set()
@@ -98,13 +162,11 @@ def save_onboarding_state():
     os.replace(temp, ONBOARDING_STATE_FILE)
 
 
-# AI chat conversation history — keyed by "{context}_{user_id}" so DM and server
-# mentions NEVER share history.  context is "dm" or "server".
-# {f"dm_{user_id}": [...], f"server_{user_id}": [...]}
+# AI chat history, one entry per DM or per member per channel, so conversations never mix.
 ai_conversations = {}
 AI_MAX_HISTORY = 6  # keep last 6 messages (3 back-and-forth exchanges)
 
-ANNOUNCED_FILE = "announced_live.json"
+ANNOUNCED_FILE = os.path.join(os.path.dirname(__file__), "announced_live.json")
 MEMBER_PROFILES_FILE = os.path.join(os.path.dirname(__file__), "member_profiles.json")
 MAX_MEMBER_PROFILES = 20
 
@@ -130,87 +192,177 @@ def normalize_text(text: str) -> str:
     return text
 
 def casual_match(text: str):
-    """Return a random response if text matches a casual trigger, else None.
-    Checks longest triggers first to avoid 'gg' shadowing 'ggs'."""
+    """Return a random reply when the message *is* a casual phrase, else None.
+
+    Matching a trigger anywhere in the sentence hijacked real questions: every
+    Creole sentence containing "w" and every message containing "help" got a
+    canned reply instead of reaching the AI. Long phrases may appear anywhere;
+    medium ones allow two extra words; short ones must be the whole message.
+    """
     norm = normalize_text(text)
-    sorted_triggers = sorted(casual_responses.keys(), key=len, reverse=True)
-    for trigger in sorted_triggers:
-        norm_trigger = normalize_text(trigger)
-        pattern = r"(?<![a-z0-9])" + re.escape(norm_trigger) + r"(?![a-z0-9])"
-        if re.search(pattern, norm):
+    if not norm:
+        return None
+    total = len(norm.split())
+    for trigger in sorted(casual_responses, key=len, reverse=True):
+        wanted = normalize_text(trigger)
+        words = len(wanted.split())
+        if norm == wanted:
+            return random.choice(casual_responses[trigger])
+        if words >= 4:
+            allowed = True
+        elif words >= 2:
+            allowed = total <= words + 2 and "{COMMAND_LIST}" not in casual_responses[trigger][0]
+        else:
+            allowed = False
+        if allowed and re.search(rf"(?<!\w){re.escape(wanted)}(?!\w)", norm):
             return random.choice(casual_responses[trigger])
     return None
 
-def get_command_list(dm: bool = False) -> str:
-    """Return the full command-list help string.
-    dm=True adds the invite link footer (only shown in DMs, never in server channels).
-    """
-    base = (
-        "**Kòmand SideBot:**\n\n"
-        "**🤖 AI Chat**\n"
-        "`@SideBot [mesaj]` — Pale avè m dirèkteman, map reponn! (AI)\n"
-        "*(Ekri m nan DM tou — mwen konn pale!)*\n\n"
-        "**🎮 Jeneyal**\n"
-        "`bot kiye la` — Montre ki moun ki online nan chanèl la\n"
-        "`gg` / `ggs` — Mwen reponn GG back\n"
-        "`sak pase` / `sakpase` — Map reponn map boule\n\n"
-        "**📢 Live**\n"
-        "`bot whoslive` — Checke ki moun ki ap fè live sou TikTok oswa Twitch\n\n"
-        "**💬 Mesaj**\n"
-        "`bot send [mesaj] on [chanèl]` — Voye yon mesaj nan yon chanèl espesifik\n"
-        "`bot clean [kantite]` — Efase yon kantite mesaj (ex: `bot clean 50`)\n\n"
-        "**🗳️ Sondaj**\n"
-        "`bot create_poll [chanèl] [wòl] [kesyon]` — Kreye yon sondaj\n"
-        "`bot assign_poll_role` — Bay wòl la pou moun ki vote ✅\n\n"
-        "**👥 Wòl**\n"
-        "`bot create_role [non wòl]` — Kreye yon nouvo wòl ak yon koulè owaza\n"
-        "`bot assign_role [@user] [non wòl]` — Bay yon wòl a yon manm\n\n"
-        "**🎙️ Vwa (Voice)**\n"
-        "`bot join [chanèl]` — Antre nan yon chanèl vwa (ex: `bot join general`)\n"
-        "`bot leave` — Kite chanèl vwa a"
-    )
-    if dm:
-        base += f"\n\n💡 *Ou renmen SideBot? Invite li nan pwòp sèvè pa w:*\n{INVITE_URL}"
-    return base
 
-def resolve_reply(raw: str, dm: bool = False) -> str:
-    """Substitute {COMMAND_LIST} and {INVITE_URL} sentinels in a casual reply.
-    dm=True: include invite link in command list and resolve {INVITE_URL}.
-    dm=False (server): command list has no invite link; {INVITE_URL} is left unresolved
-               (the server mention handler intercepts invite responses before this runs).
-    """
-    if "{COMMAND_LIST}" in raw:
-        return get_command_list(dm=dm)
-    if "{INVITE_URL}" in raw:
-        if dm:
-            return raw.replace("{INVITE_URL}", INVITE_URL)
-        # In a server channel the caller should have intercepted — return as-is (safety net)
-        return raw
-    return raw
+# Greetings SideBot answers without being mentioned.
+UNPROMPTED_CASUAL = {"sak pase", "sakpase", "sa k pase", "gg", "ggs"}
+UNPROMPTED_COOLDOWN_SECONDS = 10
+_unprompted_last = {}
+
+SERVER_INVITE_REPLY = (
+    "🔒 I don't post my invite link in public channels.\n"
+    "DM me `invite` and I'll send it to you."
+)
+
+
+def invite_text():
+    return (
+        "👋 **Want SideBot in your own server?**\n"
+        f"Open this link, pick your server and authorize:\n{INVITE_URL}\n"
+        "You need **Manage Server** permission there."
+    )
 
 
 def is_invite_response(raw: str) -> bool:
-    """Return True if a casual reply is an invite-link response (contains {INVITE_URL})."""
     return "{INVITE_URL}" in raw
 
-# ── Command-detection helper ───────────────────────────────────
-_REGISTERED_COMMANDS = {
-    "whoslive", "what", "clean", "clear", "silent", "custom", "links", "anime", "movies", "football", "manga", "music", "clips", "games", "dayone", "create", "create_role", "assign_role",
-    "create_poll", "assign_poll_role", "invite", "send", "wipe",
-    "join", "leave", "list", "delete_role", "create_access_role", "kick", "ban", "unban", "roleperms", "rolepermissions", "rank", "leaderboard", "top", "ranks", "setupranks", "rankicons", "badges", "badge", "equipbadge", "equiprankbadge", "vault",
-}
-_INLINE_COMMANDS = {"kiye la"}  # handled inline in on_message, not via @bot.command
+
+# (section title, ((usage, description), ...)). tests/ checks every command is listed.
+HELP_SECTIONS = (
+    ("🏆 XP & Badges", (
+        ("rank [@member]", "Rank card"),
+        ("leaderboard", "Top 10 by XP"),
+        ("ranks", "XP needed for each rank"),
+        ("badges [@member]", "Unlocked and special badges"),
+        ("equipbadge NUMBER", "Choose your badge"),
+    )),
+    ("🔴 Live & Socials", (
+        ("whoslive", "Who is streaming right now"),
+        ("what @member socials", "Someone's saved links"),
+        ("unlink PLATFORM", "Remove your saved link (or `all`)"),
+    )),
+    ("🌐 Resources", (
+        ("links", "All resource categories"),
+        ("anime | movies | football | manga | music | clips | games", "Open one category"),
+    )),
+    ("🤖 Everyday", (
+        ("create poll A | B | C", "Start a poll"),
+        ("what time is it", "Time, date, or `what calculator 2+2`"),
+        ("kiye la", "Who is online in this channel"),
+        ("use [1-6]", "Step-by-step manual"),
+        ("ping", "Is SideBot awake?"),
+        ("silent on/off", "Auto-delete my replies to you"),
+        ("invite", "Add SideBot to your server (DM me)"),
+        ("join [channel] / leave", "Voice channel"),
+        ("509vault", "One-time code for the Vault"),
+        ("dayone", "Day-one channel access"),
+    )),
+    ("🛠️ Moderators", (
+        ("clean 10", "Delete recent messages"),
+        ("kick | ban | unban", "Moderation"),
+        ("create", "Channel, thread, role, poll, event"),
+        ("create_role | delete_role | assign_role | create_access_role", "Roles"),
+        ("create_poll CHANNEL ROLE QUESTION", "Yes/no poll that can grant a role"),
+        ("assign_poll_role", "Give that role to the ✅ voters"),
+        ("send MESSAGE on CHANNEL", "Post as SideBot"),
+        ("custom", "Custom commands"),
+        ("badge | rankicons | setupranks", "Rank and badge setup"),
+        ("roleperms", "Role permissions (admin)"),
+        ("vault | links set", "Vault and resource setup"),
+    )),
+)
+
+
+def build_help_embed(dm: bool = False):
+    embed = nextcord.Embed(
+        title="SideBot commands",
+        description=(
+            "Start with `509`, `bot`, `sidebot` or `!`. Example: `509 rank`\n"
+            "Mention me or DM me to chat with AI. I answer in the language you write in."
+        ),
+        colour=0x46D477,
+    )
+    for title, rows in HELP_SECTIONS:
+        embed.add_field(
+            name=title,
+            value="\n".join(f"`{usage}` {text}" for usage, text in rows),
+            inline=False,
+        )
+    if dm:
+        embed.add_field(name="💡 Add SideBot to your server", value=f"[Invite link]({INVITE_URL})", inline=False)
+    return embed
+
+
+async def send_casual(message, raw):
+    """Send a casual reply, expanding the help and invite placeholders."""
+    if "{COMMAND_LIST}" in raw:
+        await message.channel.send(embed=build_help_embed(dm=message.guild is None))
+    elif is_invite_response(raw):
+        await message.channel.send(SERVER_INVITE_REPLY if message.guild else invite_text())
+    elif message.guild:
+        await message.reply(raw)
+    else:
+        await message.channel.send(raw)
+
+
+# ── Command-detection helpers ──────────────────────────────────
+def strip_text_prefix(text):
+    """Return text after a SideBot prefix, or None when there is no prefix."""
+    stripped = text.strip()
+    for prefix in TEXT_PREFIXES:
+        if stripped[:len(prefix)].casefold() == prefix:
+            return stripped[len(prefix):].strip()
+    return None
+
 
 def is_command_text(text: str) -> bool:
-    """Return True if text looks like a bot command (with or without 'bot ' prefix)."""
-    s = text.lower().strip()
-    for pfx in ("509 ", "bot ", "bobot ", "sidebot ", "side bot ", "!"):
-        if s.startswith(pfx):
-            s = s[len(pfx):]
-            break
-    first = s.split()[0] if s.split() else ""
-    return first in _REGISTERED_COMMANDS or any(s.startswith(c) for c in _INLINE_COMMANDS)
-# ──────────────────────────────────────────────────────────────
+    """True when text is a prefixed SideBot command (registered or inline)."""
+    rest = strip_text_prefix(text)
+    if not rest:
+        return False
+    return bot.get_command(rest.split()[0]) is not None or rest.casefold().startswith("kiye la")
+
+
+# These can carry passwords, so they never fall through to the AI provider.
+SECRET_COMMANDS = {"vault", "dayone"}
+# Commands that make sense in a DM. Everything else needs a server.
+DM_COMMANDS = {"vault", "dayone", "invite", "list", "use", "ping", "what", "links",
+               "anime", "movies", "football", "manga", "music", "clips", "games"}
+
+
+def is_real_command(ctx):
+    """Tell a command from a sentence that merely starts with a command word.
+
+    "bot top 5 players ever" is a question for the AI, not `leaderboard`.
+    """
+    if not ctx.valid:
+        return False
+    command = ctx.command
+    if command.name in SECRET_COMMANDS:
+        return True
+    view = ctx.view
+    extra = view.buffer[view.index:].strip()
+    if not extra:
+        return True
+    if isinstance(command, commands.Group):
+        return command.get_command(extra.split()[0]) is not None
+    return bool(command.clean_params)
+
 
 # ── Tool functions for Groq tool-calling ──────────────────────
 def get_current_datetime() -> str:
@@ -236,6 +388,8 @@ _WMO_CONDITIONS = {
 
 def get_weather(location: str) -> str:
     """Geocode via Open-Meteo and fetch current weather (no API key needed)."""
+    if not (location or "").strip():
+        return "No location given. Ask the user which city they mean."
     try:
         geo = requests.get(
             "https://geocoding-api.open-meteo.com/v1/search",
@@ -265,7 +419,8 @@ def get_weather(location: str) -> str:
         condition = _WMO_CONDITIONS.get(cw.get("weathercode", -1), "unknown conditions")
         return f"{city}, {country}: {temp_c}°C ({temp_f}°F), {condition}"
     except Exception as e:
-        return f"Weather lookup failed: {e}"
+        print(f"[weather] lookup failed: {type(e).__name__}")
+        return "Weather lookup failed."
 # ──────────────────────────────────────────────────────────────
 
 # ── Web dashboard ──────────────────────────────────────────────
@@ -285,7 +440,7 @@ def require_auth(f):
     @functools.wraps(f)
     def decorated(*args, **kwargs):
         if not DASHBOARD_PASSWORD:
-            return Response("Dashboard is disabled: set DASHBOARD_PASSWORD in Replit Secrets.", 503)
+            return Response("Dashboard is disabled: set DASHBOARD_PASSWORD in the host's secrets.", 503)
         if session.get("dashboard_authenticated") is not True:
             if request.path.startswith("/api/"):
                 return jsonify({"error": "Authentication required"}), 401
@@ -396,6 +551,9 @@ DASHBOARD_HTML = """
 </main>
 <footer>SideBot Monitor &nbsp;·&nbsp; Auto-refreshes every <span>30s</span></footer>
 <script>
+const escapeHtml = value => String(value ?? '—').replace(/[&<>"']/g, char => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+}[char]));
 async function load() {
   try {
     const r = await fetch('/api/status');
@@ -411,7 +569,7 @@ async function load() {
     const liveEl = document.getElementById('live-list');
     if (d.currently_live.length) {
       liveEl.innerHTML = d.currently_live.map(u =>
-        `<span class="pill live"><span class="dot"></span>${u}</span>`
+        `<span class="pill live"><span class="dot"></span>${escapeHtml(u)}</span>`
       ).join('');
     } else {
       liveEl.innerHTML = '<div class="empty">No one is live right now</div>';
@@ -425,7 +583,7 @@ async function load() {
     ];
     if (all.length) {
       trackedEl.innerHTML = all.map(({u,p}) =>
-        `<span class="pill"><span class="dot"></span>${u} <span class="platform">${p}</span></span>`
+        `<span class="pill"><span class="dot"></span>${escapeHtml(u)} <span class="platform">${p}</span></span>`
       ).join('');
     } else {
       trackedEl.innerHTML = '<div class="empty">No accounts tracked</div>';
@@ -434,9 +592,6 @@ async function load() {
     // Recently completed member onboarding profiles
     const membersEl = document.getElementById('members-list');
     if (d.recent_members.length) {
-      const escapeHtml = value => String(value ?? '—').replace(/[&<>"']/g, char => ({
-        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-      }[char]));
       const formatJoinTime = value => {
         const date = new Date(value);
         return Number.isNaN(date.getTime())
@@ -463,7 +618,7 @@ async function load() {
     const evEl = document.getElementById('event-log');
     if (d.recent_events.length) {
       evEl.innerHTML = [...d.recent_events].reverse().map(e =>
-        `<div class="event"><span class="ts">${e.time}</span><span class="text">${e.msg}</span></div>`
+        `<div class="event"><span class="ts">${e.time}</span><span class="text">${escapeHtml(e.msg)}</span></div>`
       ).join('');
     } else {
       evEl.innerHTML = '<div class="empty">No events yet</div>';
@@ -537,13 +692,14 @@ LOGIN_HTML = """
 @web_app.route("/login", methods=["GET", "POST"])
 def dashboard_login():
     if not DASHBOARD_PASSWORD:
-        return Response("Dashboard is disabled: set DASHBOARD_PASSWORD in Replit Secrets.", 503)
+        return Response("Dashboard is disabled: set DASHBOARD_PASSWORD in the host's secrets.", 503)
     error = None
     if request.method == "POST":
         submitted_password = request.form.get("password", "")
-        if hmac.compare_digest(submitted_password, DASHBOARD_PASSWORD):
+        if hmac.compare_digest(submitted_password.encode(), DASHBOARD_PASSWORD.encode()):
             session["dashboard_authenticated"] = True
             return redirect(url_for("dashboard"))
+        time.sleep(1)  # slow down password guessing
         error = "Incorrect password."
     return render_template_string(LOGIN_HTML, error=error)
 
@@ -579,44 +735,95 @@ def run_web_server():
 # ──────────────────────────────────────────────────────────────
 
 # ── Sports scores via ESPN public API ─────────────────────────
-def get_sports_scores(team_or_match: str) -> str:
-    """Fetch live/recent sports scores from ESPN's public unofficial API."""
-    ENDPOINTS = [
-        ("Soccer", "https://site.api.espn.com/apis/site/v2/sports/soccer/all.1/scoreboard"),
-        ("NFL",    "https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard"),
-        ("NBA",    "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"),
-        ("MLB",    "https://site.api.espn.com/apis/site/v2/sports/baseball/mlb/scoreboard"),
-    ]
-    query_words = [w for w in team_or_match.lower().split() if len(w) > 2]
-    found = []
-    for sport_name, url in ENDPOINTS:
-        try:
-            resp = requests.get(url, timeout=5)
-            if resp.status_code != 200:
-                continue
-            for event in resp.json().get("events", []):
-                name_full = (event.get("name", "") + " " + event.get("shortName", "")).lower()
-                if not any(w in name_full for w in query_words):
-                    continue
-                comp = (event.get("competitions") or [{}])[0]
-                competitors = comp.get("competitors", [])
-                status = event.get("status", {}).get("type", {}).get("description", "—")
-                if len(competitors) >= 2:
-                    h, a = competitors[0], competitors[1]
-                    h_name  = h.get("team", {}).get("displayName", "?")
-                    a_name  = a.get("team", {}).get("displayName", "?")
-                    h_score = h.get("score", "—")
-                    a_score = a.get("score", "—")
-                    found.append(f"[{sport_name}] {h_name} {h_score}–{a_score} {a_name} ({status})")
-        except Exception:
+ESPN_LEAGUES = (
+    ("Premier League", "soccer/eng.1"), ("La Liga", "soccer/esp.1"),
+    ("Champions League", "soccer/uefa.champions"), ("Serie A", "soccer/ita.1"),
+    ("Bundesliga", "soccer/ger.1"), ("Ligue 1", "soccer/fra.1"), ("MLS", "soccer/usa.1"),
+    ("NBA", "basketball/nba"), ("NFL", "football/nfl"), ("MLB", "baseball/mlb"), ("NHL", "hockey/nhl"),
+)
+TEAM_ALIASES = {
+    "barca": "barcelona", "psg": "paris saint-germain", "man u": "manchester united",
+    "man utd": "manchester united", "man united": "manchester united",
+    "man city": "manchester city", "spurs": "tottenham", "juve": "juventus",
+    "atletico": "atletico madrid",
+}
+SPORTS_FILLER = {"fc", "cf", "the", "score", "scores", "schedule", "match", "game", "games",
+                 "today", "tonight", "tomorrow", "next", "last", "live", "result", "results"}
+
+
+def sports_sides(query):
+    """Split "Madrid vs Barca" into word lists that must each match one event."""
+    sides = []
+    for side in re.split(r"\s+(?:vs?|versus|against|-)\.?\s+", (query or "").strip(), flags=re.I):
+        plain = normalize_text(side)
+        plain = " ".join(w for w in plain.split() if w not in SPORTS_FILLER)
+        plain = normalize_text(TEAM_ALIASES.get(plain, plain).replace("-", " "))
+        if plain:
+            sides.append(plain.split())
+    return sides
+
+
+def match_sports_events(league, events, sides, now=None):
+    """Return (sort key, text) for the events that match every requested side."""
+    from zoneinfo import ZoneInfo
+    now = now or datetime.now(timezone.utc)
+    rows = []
+    for event in events:
+        competition = (event.get("competitions") or [{}])[0]
+        teams = competition.get("competitors") or []
+        if len(teams) < 2:
             continue
-    if found:
-        return "\n".join(found[:4])
-    search = requests.utils.quote(team_or_match)
-    return (
-        f"No live/recent scores found for '{team_or_match}' right now. "
-        f"Check ESPN: https://www.espn.com/search/_/q/{search}"
-    )
+        names = [t.get("team", {}).get("displayName", "?") for t in teams[:2]]
+        haystack = set(normalize_text(" ".join(names).replace("-", " ")).split())
+        if not all(all(word in haystack for word in side) for side in sides):
+            continue
+        kind = event.get("status", {}).get("type", {})
+        state = kind.get("state", "")
+        try:
+            start = datetime.fromisoformat(event["date"].replace("Z", "+00:00"))
+        except (KeyError, ValueError):
+            continue
+        when = start.astimezone(ZoneInfo("America/New_York")).strftime("%a %b %d, %I:%M %p ET")
+        if state == "pre":
+            text = f"[{league}] {names[0]} vs {names[1]}, scheduled {when}"
+        else:
+            text = (f"[{league}] {names[0]} {teams[0].get('score', '?')}-{teams[1].get('score', '?')} "
+                    f"{names[1]} ({kind.get('description', state)}, {when})")
+        order = {"in": 0, "pre": 1}.get(state, 2)
+        rows.append(((order, abs((start - now).total_seconds())), text))
+    return rows
+
+
+def get_sports_scores(team_or_match: str) -> str:
+    """Live, recent (3 days) and upcoming (7 days) games from ESPN's public scoreboard."""
+    from concurrent.futures import ThreadPoolExecutor
+    sides = sports_sides(team_or_match)
+    if not sides:
+        return "No team given. Ask the user which team they mean."
+    today = datetime.now(timezone.utc)
+    dates = f"{today - timedelta(days=3):%Y%m%d}-{today + timedelta(days=7):%Y%m%d}"
+
+    def fetch(entry):
+        league, path = entry
+        try:
+            response = requests.get(
+                f"https://site.api.espn.com/apis/site/v2/sports/{path}/scoreboard",
+                params={"dates": dates, "limit": 300}, timeout=8,
+            )
+            response.raise_for_status()
+            return match_sports_events(league, response.json().get("events", []), sides)
+        except (requests.RequestException, ValueError, AttributeError, TypeError):
+            return None
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(fetch, ESPN_LEAGUES))
+    if all(result is None for result in results):
+        return "The sports service is unreachable right now."
+    rows = sorted((row for result in results if result for row in result), key=lambda row: row[0])
+    if rows:
+        return "\n".join(text for _, text in rows[:6])
+    return (f"No game found for '{team_or_match}' from 3 days ago to 7 days ahead in: "
+            + ", ".join(name for name, _ in ESPN_LEAGUES) + ".")
 # ──────────────────────────────────────────────────────────────
 
 def load_announced_sessions():
@@ -629,8 +836,7 @@ def load_announced_sessions():
 
 def save_announced_sessions():
     """Persist the current announced-live set to disk."""
-    with open(ANNOUNCED_FILE, "w") as f:
-        json.dump(list(announced_live_sessions), f)
+    _atomic_json_save(ANNOUNCED_FILE, sorted(announced_live_sessions))
 
 announced_live_sessions = load_announced_sessions()
 
@@ -666,16 +872,12 @@ member_profiles = load_member_profiles()
 def load_usernames(filename):
     try:
         with open(filename, "r") as file:
-            return set(file.read().splitlines())
+            return {line.strip() for line in file if line.strip()}
     except FileNotFoundError:
         return set()
 
-def save_usernames(filename, usernames):
-    with open(filename, "w") as file:
-        file.write("\n".join(usernames))
-
-bot.tiktok_usernames = load_usernames("tiktok_users.txt")
-bot.twitch_usernames = load_usernames("twitch_users.txt")
+bot.tiktok_usernames = load_usernames(os.path.join(os.path.dirname(__file__), "tiktok_users.txt"))
+bot.twitch_usernames = load_usernames(os.path.join(os.path.dirname(__file__), "twitch_users.txt"))
 
 
 WELCOME_GUIDE_MARKER = "🇭🇹 **WELCOME TO THE 509!**"
@@ -721,7 +923,9 @@ Say hello in #509-chat!
 
 async def ensure_welcome_guide(guild):
     """Keep a persistent guide in #welcome and preserve unrelated pinned messages."""
-    channel = nextcord.utils.get(guild.text_channels, name="welcome")
+    if not is_home_guild(guild):
+        return
+    channel = find_text_channel(guild, "welcome")
     if not channel:
         return
     try:
@@ -747,10 +951,14 @@ async def ensure_welcome_guide(guild):
 
 
 @tasks.loop(minutes=15)
+@resilient
 async def welcome_cleanup():
     """Leave pinned messages alone and remove all unpinned #welcome messages."""
     for guild in bot.guilds:
-        channel = nextcord.utils.get(guild.text_channels, name="welcome")
+        # Never wipe another server's #welcome.
+        if not is_home_guild(guild):
+            continue
+        channel = find_text_channel(guild, "welcome")
         if not channel:
             continue
         perms = channel.permissions_for(guild.me)
@@ -760,7 +968,7 @@ async def welcome_cleanup():
         try:
             removed = 0
             async for message in channel.history(limit=1000):
-                if message.pinned:
+                if message.pinned or message.content.startswith(WELCOME_GUIDE_MARKER):
                     continue
                 try:
                     await message.delete()
@@ -811,6 +1019,7 @@ def fetch_free_game_offers():
     return data if isinstance(data, list) else []
 
 @tasks.loop(hours=2)
+@resilient
 async def free_games_watch():
     """Announce newly discovered full game giveaways without startup flooding."""
     try:
@@ -820,7 +1029,7 @@ async def free_games_watch():
         return
     now_ids = {str(item["id"]) for item in offers if isinstance(item, dict) and "id" in item}
     for guild in bot.guilds:
-        channel = nextcord.utils.get(guild.text_channels, name="free-games")
+        channel = find_text_channel(guild, "free-games")
         if not channel or not channel.permissions_for(guild.me).send_messages:
             continue
         key = str(guild.id)
@@ -897,7 +1106,7 @@ async def remove_stale_vault_slash_commands():
 @bot.event
 async def on_ready():
     global bot_start_time
-    bot_start_time = datetime.utcnow().isoformat()
+    bot_start_time = bot_start_time or datetime.now(timezone.utc).isoformat()
     print(f"Bot is ready! Logged in as {bot.user.name}")
     print("Mwen back anbet! 🚀")
     print("[vault] ACTIVE MODE: random six-digit single-use DM codes; 509vault issues a code")
@@ -921,13 +1130,16 @@ async def on_ready():
     if not free_games_watch.is_running():
         free_games_watch.start()
     for guild in bot.guilds:
-        await ensure_rank_roles(guild)
-        badge_roles = existing_rank_badge_roles(guild)
-        if badge_roles:
-            await sync_all_rank_badge_roles(guild, badge_roles)
-        await ensure_welcome_guide(guild)
-        await ensure_channel_topics(guild)
-        await cleanup_stale_vault_roles(guild)
+        try:
+            await ensure_rank_roles(guild)
+            badge_roles = existing_rank_badge_roles(guild)
+            if badge_roles:
+                await sync_all_rank_badge_roles(guild, badge_roles)
+            await ensure_welcome_guide(guild)
+            await ensure_channel_topics(guild)
+            await cleanup_stale_vault_roles(guild)
+        except Exception:
+            print(f"[startup] Setup failed in {guild.name}:\n{traceback.format_exc()}")
 
 @bot.event
 async def on_guild_join(guild):
@@ -944,9 +1156,8 @@ async def on_guild_join(guild):
         try:
             await target.send(
                 "Yo! SideBot here. 👋\n"
-                "I'm ready — ask me stuff, I got you.\n"
-                "Gaming, weather, casual chat — I speak Creole too.\n"
-                "Type `@SideBot help` if you're lost."
+                "Mention me to ask anything: games, scores, weather, or just chat. Mwen pale kreyòl tou.\n"
+                "Type `bot help` to see my commands."
             )
             add_event(f"🆕 Joined server: {guild.name}")
         except Exception as e:
@@ -971,9 +1182,9 @@ def save_welcome_join_receipts():
     os.replace(temp, JOIN_RECEIPTS_FILE)
 
 @tasks.loop(minutes=30)
+@resilient
 async def missed_join_monitor():
     """Catch member joins missed during downtime without repeating old welcomes."""
-    from datetime import timedelta, timezone
     cutoff = datetime.now(timezone.utc) - timedelta(hours=72)
     for guild in bot.guilds:
         state = welcome_join_receipts.setdefault(str(guild.id), {})
@@ -1007,8 +1218,10 @@ async def missed_join_monitor_ready():
 
 @bot.event
 async def on_member_join(member):
-    """Assign all accessible roles and start the onboarding DM flow."""
-    stamp = member.joined_at.isoformat() if member.joined_at else datetime.utcnow().isoformat()
+    """Assign the configured welcome role and start the onboarding DM flow."""
+    if member.bot:
+        return
+    stamp = (member.joined_at or datetime.now(timezone.utc)).isoformat()
     state = welcome_join_receipts.setdefault(str(member.guild.id), {})
     if state.get(str(member.id)) == stamp:
         return
@@ -1032,16 +1245,36 @@ async def on_member_join(member):
         onboarding_state[member.id] = {
             "step": "nickname",
             "data": {},
-            "guild_id": member.guild.id
+            "guild_id": member.guild.id,
+            "started": time.time(),
         }
         save_onboarding_state()
         await member.send(
             f"Alo **{member.display_name}**! 👋 Welcome to The 509! / Byenveni nan The 509!\n\n"
             f"**What's your nickname? / Kijan w vle nou rele w nan server a?**\n"
-            f"Reply with the name you'd like us to call you. / Reponn ak non ou vle nou rele w."
+            f"Reply with the name you'd like us to call you. / Reponn ak non ou vle nou rele w.\n"
+            f"Your answers are shared with the server. Reply `skip` to skip. / Ekri `skip` pou sote sa."
         )
     except Exception as e:
-        print(f"Could not DM {member.name} for onboarding: {e}")
+        # DMs are closed: do not treat a much later DM as an onboarding answer.
+        onboarding_state.pop(member.id, None)
+        save_onboarding_state()
+        print(f"Could not DM a new member for onboarding: {type(e).__name__}")
+
+
+ONBOARDING_MAX_AGE_SECONDS = 7 * 86400
+
+
+def onboarding_active(user_id):
+    """Drop abandoned onboardings so an old one can't swallow a new conversation."""
+    state = onboarding_state.get(user_id)
+    if not state:
+        return False
+    if time.time() - state.setdefault("started", time.time()) > ONBOARDING_MAX_AGE_SECONDS:
+        onboarding_state.pop(user_id, None)
+        save_onboarding_state()
+        return False
+    return True
 
 
 async def handle_onboarding(message):
@@ -1054,6 +1287,12 @@ async def handle_onboarding(message):
     step = state["step"]
     data = state["data"]
     text = message.content.strip()
+
+    if text.casefold() in ("skip", "cancel", "stop"):
+        onboarding_state.pop(user_id, None)
+        save_onboarding_state()
+        await message.channel.send("No problem, skipped! Ask me anything. / Pa gen pwoblèm!")
+        return
 
     if step in ("nickname", "name"):
         if not text or len(text) > 64:
@@ -1095,7 +1334,7 @@ async def finish_onboarding(message, state):
     guild_id = state["guild_id"]
 
     await message.channel.send(
-        "✅ Mèsi! Tout enfòmasyon yo anrejistre. Enjoy sèvè a! 🎮🔥"
+        "✅ Thanks, you're all set. Enjoy the server! / Mèsi, enjoy sèvè a! 🎮🔥"
     )
 
     guild = bot.get_guild(guild_id)
@@ -1110,7 +1349,7 @@ async def finish_onboarding(message, state):
         "join_time": (
             joined_at.isoformat()
             if joined_at
-            else datetime.utcnow().isoformat() + "Z"
+            else datetime.now(timezone.utc).isoformat()
         ),
     }
     record_member_profile(profile)
@@ -1120,21 +1359,24 @@ async def finish_onboarding(message, state):
     # Post summary to #member-info (fallback to #general)
     if guild:
         info_channel = (
-            nextcord.utils.get(guild.channels, name="member-info")
-            or nextcord.utils.get(guild.channels, name="general")
+            find_text_channel(guild, "member-info")
+            or find_text_channel(guild, "general")
         )
         if info_channel:
             mention = member.mention if member else f"User {user_id}"
             lines = [
                 f"📋 **Nouvo manm:** {mention}",
-                f"👤 Non: **{data.get('name', '—')}**",
+                f"👤 Non: **{nextcord.utils.escape_markdown(data.get('name', '—'))}**",
                 f"🎯 Rezon: **{data.get('reason', '—')}**",
             ]
             if "game_username" in data:
                 lines.append(f"🎮 Username {data['reason']}: **{data['game_username']}**")
             if "console_username" in data:
                 lines.append(f"🕹️ Console username: **{data['console_username']}**")
-            await info_channel.send("\n".join(lines))
+            try:
+                await info_channel.send("\n".join(lines))
+            except nextcord.DiscordException as exc:
+                print(f"[onboarding] Could not post summary in {guild.name}: {exc}")
 
 
 _GROQ_TOOLS = [
@@ -1164,7 +1406,7 @@ _GROQ_TOOLS = [
         "type": "function",
         "function": {
             "name": "get_sports_scores",
-            "description": "Fetch live or recent sports scores from ESPN. ALWAYS call this for sports score questions — never invent scores.",
+            "description": "Live scores, results from the last 3 days and fixtures for the next 7 days, from ESPN. ALWAYS call this for questions about scores, results, schedules or who a team plays.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1177,114 +1419,184 @@ _GROQ_TOOLS = [
 ]
 
 _GROQ_SYSTEM = (
-    "You are SideBot, a Discord bot for a Haitian Creole gaming community (FIFA, COD, TikTok, Twitch). "
-    "Respond as a helpful Discord bot: concise (stay under 2000 characters), casual, gaming-aware. "
-    "LANGUAGE: default to English. Only switch to another language (Haitian Creole, French, Spanish, etc.) "
-    "if the user clearly writes in that language — do NOT assume Creole just because the community is Haitian. "
-    "When the user does write in Haitian Creole, use authentic casual slang, not textbook-formal Creole. "
-    "TOOL DISCIPLINE: when asked about weather, sports scores, or current time/date, "
-    "you MUST call the appropriate tool — NEVER guess or hallucinate data. "
-    "If a tool returns no results or fails, tell the user honestly: "
-    "'I couldn\\'t fetch that info, but you can check [ESPN / weather.com / etc.]'. "
-    "Never invent temperatures, scores, schedules, or timestamps."
+    "You are SideBot, the Discord bot of The 509, a Haitian gaming and hangout community "
+    "(EA FC, COD, football, anime, TikTok, Twitch). Be concise, casual and gaming-aware. "
+    "Keep replies under 1500 characters and use only Discord markdown, no tables. "
+    "LANGUAGE: reply in English by default. Reply in another language only when the user's latest "
+    "message is clearly written in it. Never mix languages. In Haitian Creole, be natural and casual. "
+    "FACTS: for weather, scores, results, schedules or fixtures you MUST call the matching tool and "
+    "only report what it returned. If it fails or finds nothing, say so plainly. "
+    "Never write that you are calling a tool, and never invent scores, dates, links or live status. "
+    "If something may have changed since your training, say you are not sure. "
+    "ABILITIES: you cannot run commands, join servers, open links, moderate or DM people from chat. "
+    "Point to the command instead: `bot rank`, `bot leaderboard`, `bot whoslive`, `bot links`, "
+    "`bot create poll A | B`, `bot help`. To add you to a server, tell them to DM you the word invite."
 )
 
-_GROQ_MODEL = "openai/gpt-oss-120b"
+GROQ_MODELS = tuple(dict.fromkeys(
+    m for m in (os.getenv("GROQ_MODEL", "").strip(), "openai/gpt-oss-120b", "openai/gpt-oss-20b") if m
+))
+AI_MAX_TOOL_ROUNDS = 3
+AI_COOLDOWN_SECONDS = 3
+_ai_last_request = {}
+_groq_client = None
 
-def get_ai_response(user_id: int, user_message: str, context: str = "server") -> str:
-    """Stage 2: Groq AI, full error logging, context-separated history.
 
-    context: 'dm' or 'server' — histories are stored under separate keys so a
-    user's DM conversation and their server @mention conversation never mix.
-    """
-    from openai import OpenAI
-    client = OpenAI(
-        api_key=os.getenv("GROQ_API_KEY"),
-        base_url="https://api.groq.com/openai/v1",
-    )
+def groq_client():
+    global _groq_client
+    if _groq_client is None:
+        from openai import OpenAI
+        _groq_client = OpenAI(
+            api_key=os.getenv("GROQ_API_KEY"),
+            base_url="https://api.groq.com/openai/v1",
+            timeout=30, max_retries=1,
+        )
+    return _groq_client
 
-    conv_key = f"{context}_{user_id}"
-    history = ai_conversations.setdefault(conv_key, [])
-    history.append({"role": "user", "content": user_message})
-    if len(history) > AI_MAX_HISTORY:
-        ai_conversations[conv_key] = history[-AI_MAX_HISTORY:]
-        history = ai_conversations[conv_key]
 
-    messages = [{"role": "system", "content": _GROQ_SYSTEM}, *history]
-
+def run_ai_tool(name, arguments):
     try:
-        response = client.chat.completions.create(
-            model=_GROQ_MODEL,
-            messages=messages,
-            tools=_GROQ_TOOLS,
-            tool_choice="auto",
-            max_tokens=200,
-        )
-    except Exception as e:
-        full_err = traceback.format_exc()
-        print(f"[Groq ERROR] Full exception:\n{full_err}")
-        print(f"[Groq ERROR] Request body sent:\n{json.dumps(messages, default=str, indent=2)}")
-        raise
+        args = json.loads(arguments or "{}")
+    except json.JSONDecodeError:
+        args = {}
+    if not isinstance(args, dict):
+        args = {}
+    if name == "get_current_datetime":
+        return get_current_datetime()
+    if name == "get_weather":
+        return get_weather(str(args.get("location") or ""))
+    if name == "get_sports_scores":
+        return get_sports_scores(str(args.get("team_or_match") or ""))
+    return f"Unknown tool '{name}'."
 
-    msg = response.choices[0].message
-    reply = (msg.content or "").strip()
 
-    if msg.tool_calls:
-        # Convert the SDK model to a plain dict before sending it back. This
-        # keeps the assistant tool-call message in the exact shape Groq expects.
-        assistant_message = (
-            msg.model_dump(exclude_none=True)
-            if hasattr(msg, "model_dump")
-            else {
-                "role": "assistant",
-                "content": msg.content,
-                "tool_calls": [
-                    {
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {
-                            "name": tc.function.name,
-                            "arguments": tc.function.arguments,
-                        },
-                    }
-                    for tc in msg.tool_calls
-                ],
-            }
-        )
-        messages.append(assistant_message)
-        for tc in msg.tool_calls:
-            fn = tc.function.name
+def _ai_completion(model, messages, use_tools):
+    """Run one conversation turn on one model, resolving tool calls."""
+    client = groq_client()
+    messages = list(messages)
+    for round_number in range(AI_MAX_TOOL_ROUNDS + 1):
+        # gpt-oss spends part of this budget on hidden reasoning. The old limit
+        # of 200 could run out before any visible text was produced.
+        request = {"model": model, "messages": messages, "max_completion_tokens": 1500}
+        if "gpt-oss" in model:
+            request["reasoning_effort"] = "low"
+        if use_tools:
+            request["tools"] = _GROQ_TOOLS
+            request["tool_choice"] = "auto" if round_number < AI_MAX_TOOL_ROUNDS else "none"
+        reply = client.chat.completions.create(**request).choices[0].message
+        if not reply.tool_calls:
+            return (reply.content or "").strip()
+        # Send back only the documented fields, not the SDK's extra ones.
+        messages.append({
+            "role": "assistant",
+            "content": reply.content or "",
+            "tool_calls": [
+                {"id": call.id, "type": "function",
+                 "function": {"name": call.function.name, "arguments": call.function.arguments or "{}"}}
+                for call in reply.tool_calls
+            ],
+        })
+        for call in reply.tool_calls:
+            messages.append({
+                "role": "tool", "tool_call_id": call.id,
+                "content": run_ai_tool(call.function.name, call.function.arguments),
+            })
+    return ""
+
+
+def get_ai_response(conversation: str, user_message: str) -> str:
+    """Answer one message. Only successful exchanges are kept in history."""
+    import openai
+    history = ai_conversations.get(conversation, [])
+    system = _GROQ_SYSTEM + f" Current date and time: {get_current_datetime()}."
+    messages = [{"role": "system", "content": system}, *history,
+                {"role": "user", "content": user_message[:4000]}]
+    failure = None
+    for model in GROQ_MODELS:
+        for use_tools in (True, False):
+            attempt = messages if use_tools else messages + [{
+                "role": "system",
+                "content": "Tools are unavailable for this reply. Do not state live data; say you could not look it up.",
+            }]
             try:
-                args = json.loads(tc.function.arguments) if tc.function.arguments else {}
-            except json.JSONDecodeError:
-                args = {}
-            if fn == "get_current_datetime":
-                result = get_current_datetime()
-            elif fn == "get_weather":
-                result = get_weather(args.get("location", ""))
-            elif fn == "get_sports_scores":
-                result = get_sports_scores(args.get("team_or_match", ""))
-            else:
-                result = f"Unknown tool '{fn}'."
-            print(f"[Tool] {fn}({args}) → {result}")
-            messages.append({"role": "tool", "tool_call_id": tc.id, "content": result})
-        try:
-            response2 = client.chat.completions.create(
-                model=_GROQ_MODEL, messages=messages, max_tokens=200)
-        except Exception:
-            full_err = traceback.format_exc()
-            print(f"[Groq ERROR] Tool-result call:\n{full_err}")
-            print(f"[Groq ERROR] Messages:\n{json.dumps(messages, default=str, indent=2)}")
-            raise
-        reply = (response2.choices[0].message.content or "").strip()
+                reply = _ai_completion(model, attempt, use_tools)
+            except openai.BadRequestError as exc:
+                failure = exc  # e.g. a malformed tool call: retry without tools
+                print(f"[AI] {model} rejected the request (tools={use_tools}): {ai_error_label(exc)}")
+                continue
+            except (openai.RateLimitError, openai.NotFoundError, openai.APIConnectionError,
+                    openai.InternalServerError) as exc:
+                failure = exc
+                print(f"[AI] {model} unavailable: {ai_error_label(exc)}")
+                break
+            if reply:
+                ai_conversations[conversation] = [
+                    *history,
+                    {"role": "user", "content": user_message[:4000]},
+                    {"role": "assistant", "content": reply},
+                ][-AI_MAX_HISTORY:]
+                return reply
+            failure = RuntimeError("empty reply")
+    raise failure or RuntimeError("no AI model available")
 
-    history.append({"role": "assistant", "content": reply})
-    return reply
+
+def ai_error_label(exc):
+    """Describe a failure without member messages: workflow logs may be public."""
+    status = getattr(exc, "status_code", None)
+    code = getattr(exc, "code", None)
+    return " ".join(str(part) for part in (type(exc).__name__, status, code) if part)
+
+
+def split_message(text, limit=1900):
+    """Split long text on line or word breaks to respect Discord's 2000 limit."""
+    parts = []
+    text = text.strip()
+    while len(text) > limit:
+        cut_at = max(text.rfind("\n", 0, limit), text.rfind(" ", 0, limit))
+        if cut_at < limit // 2:
+            cut_at = limit
+        parts.append(text[:cut_at].rstrip())
+        text = text[cut_at:].lstrip()
+    if text:
+        parts.append(text)
+    return parts
+
+
+async def answer_with_ai(message, prompt):
+    """Reply to a member with AI. DMs and each channel keep separate history."""
+    if not os.getenv("GROQ_API_KEY"):
+        await message.channel.send("AI chat isn't set up right now. Try `bot help` for commands.")
+        return
+    now = time.monotonic()
+    if now - _ai_last_request.get(message.author.id, float("-inf")) < AI_COOLDOWN_SECONDS:
+        await message.channel.send("One at a time! Give me a few seconds. ⏳", delete_after=5)
+        return
+    _ai_last_request[message.author.id] = now
+    conversation = (f"server_{message.channel.id}_{message.author.id}" if message.guild
+                    else f"dm_{message.author.id}")
+    try:
+        async with message.channel.typing():
+            reply = await asyncio.to_thread(get_ai_response, conversation, prompt)
+    except Exception as exc:
+        print(f"[AI] No reply: {ai_error_label(exc)}")
+        add_event(f"❌ AI error: {ai_error_label(exc)}")
+        await message.channel.send("I can't answer right now. Try again in a minute. 😅")
+        return
+    add_event(f"🤖 AI reply to {message.author.display_name}")
+    quiet = nextcord.AllowedMentions(everyone=False, roles=False, users=False, replied_user=True)
+    for index, part in enumerate(split_message(reply)):
+        if index == 0 and message.guild:
+            try:
+                await message.reply(part, allowed_mentions=quiet)
+                continue
+            except nextcord.HTTPException:
+                pass  # the original message was deleted
+        await message.channel.send(part, allowed_mentions=quiet)
 
 
 # Social links are keyed by guild and member ID, never just display name.
 SOCIAL_LINKS_FILE = os.path.join(os.path.dirname(__file__), "social_links.json")
-SOCIAL_CHANNEL_NAMES = {"self-promote", "self-promo", "self-promotion"}
+SOCIAL_CHANNEL_KEYS = {"selfpromote", "selfpromo", "selfpromotion"}
 SOCIAL_HOSTS = {
     "youtube": {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"},
     "tiktok": {"tiktok.com", "www.tiktok.com", "m.tiktok.com"},
@@ -1365,7 +1677,7 @@ def discover_social_profiles(content):
         platforms = ("youtube", "twitch", "tiktok", "instagram")
     else:
         return {}
-    if handle.lower() in ("youtube","twitch","tiktok","instagram","hello","thanks","welcome","discord","live","link"):
+    if handle.lower() in NOT_HANDLES:
         return {}
     # URL construction is a candidate only. Monitoring performs its own checks.
     urls = {
@@ -1374,7 +1686,37 @@ def discover_social_profiles(content):
         "tiktok": f"https://www.tiktok.com/@{handle}",
         "instagram": f"https://www.instagram.com/{handle}/",
     }
-    return {platform: urls[platform] for platform in platforms}
+    # Skip platforms where the handle could never exist (Twitch has no dots, for example).
+    return {platform: urls[platform] for platform in platforms
+            if re.fullmatch(HANDLE_RULES[platform], handle)}
+
+
+NOT_HANDLES = {
+    "youtube", "twitch", "tiktok", "instagram", "hello", "hey", "yo", "hi", "thanks", "thank", "welcome",
+    "discord", "live", "link", "nice", "cool", "ok", "okay", "yes", "no", "wow", "lol", "lmao", "gg", "ggs",
+    "fire", "great", "dope", "bet", "merci", "mesi", "wi", "non", "sub", "subscribe", "follow", "done", "bot",
+}
+HANDLE_RULES = {
+    "youtube": r"[A-Za-z0-9_.-]{3,30}",
+    "twitch": r"[A-Za-z0-9_]{4,25}",
+    "tiktok": r"[A-Za-z0-9_.]{2,24}",
+    "instagram": r"[A-Za-z0-9_.]{1,30}",
+}
+
+
+def store_social_links(guild_id, user_id, links, explicit):
+    """Save links and return the ones that changed.
+
+    A posted URL replaces the old link. A guess built from a bare username only
+    fills gaps, so a one-word chat message can't overwrite a real profile.
+    """
+    record = social_links.setdefault(str(guild_id), {}).setdefault(str(user_id), {})
+    changed = {p: url for p, url in links.items()
+               if record.get(p) != url and (explicit or p not in record)}
+    if changed:
+        record.update(changed)
+        save_social_links()
+    return changed
 
 
 CHANNEL_TOPICS = {
@@ -1394,7 +1736,7 @@ CHANNEL_TOPICS = {
 async def ensure_channel_topics(guild):
     """Set channel topics when SideBot starts. Intentionally never edit #welcome."""
     me = guild.me
-    if not me:
+    if not me or not is_home_guild(guild):
         return
     for channel in guild.text_channels:
         if channel.name.casefold() == "welcome":
@@ -1440,8 +1782,10 @@ def social_query(message):
         matches = [m for m in message.guild.members if
                    m.name.casefold() == lookup or m.display_name.casefold() == lookup or
                    (getattr(m, "global_name", None) or "").casefold() == lookup]
+        if not matches:
+            return None  # an ordinary sentence ending in "links" or "youtube"
         if len(matches) != 1:
-            return "I couldn't identify that member. Mention them directly, for example: `bot what @user youtube`."
+            return "Several members match that name. Mention them directly, for example: `bot what @user youtube`."
         member = matches[0]
     record = social_links.get(str(message.guild.id), {}).get(str(member.id), {})
     if not record:
@@ -1887,7 +2231,7 @@ async def grant_message_xp(message):
         return
     # Do not award points for commands, very short messages, or repeated spam.
     content = message.content.strip()
-    if len(content) < 8 or content.startswith(("!", "/")) or content.lower().startswith(("bot ", "bobot ", "sidebot ", "side bot ")):
+    if len(content) < 8 or content.startswith("/") or strip_text_prefix(content) is not None:
         return
     from time import monotonic
     key = (message.guild.id, message.author.id)
@@ -1909,18 +2253,24 @@ async def grant_message_xp(message):
 
 # Configurable resource directory. Only owner-provided URLs are returned.
 RESOURCE_LINKS_FILE = os.path.join(os.path.dirname(__file__), "resource_links.json")
+
+
+def load_editable_json(path):
+    """Load a file members edit from Discord.
+
+    The live copy is untracked so a code update (git reset) can't erase it. If
+    it is missing, use the state saved by the last run, then the repo defaults.
+    """
+    here, name = os.path.split(os.path.abspath(path))
+    for candidate in (path, os.path.join(here, "..", ".state", name), os.path.join(here, "defaults", name)):
+        data = _load_json_dict(candidate)
+        if data:
+            return data
+    return {}
+
 RESOURCE_CATEGORIES = ("anime", "movies", "football", "manga", "music", "clips", "games")
 
-def load_resource_links():
-    try:
-        with open(RESOURCE_LINKS_FILE, encoding="utf-8") as handle:
-            data = json.load(handle)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError) as exc:
-        print(f"[resources] load failed: {exc}")
-        return {}
-
-resource_links = load_resource_links()
+resource_links = load_editable_json(RESOURCE_LINKS_FILE)
 
 def save_resource_links():
     temporary = RESOURCE_LINKS_FILE + ".tmp"
@@ -1942,18 +2292,32 @@ def resource_reply(category):
         item = {}
     url = str(item.get("url", ""))
     if not resource_url_valid(url):
-        return f"No {category} resource configured yet. Ask a moderator."
+        # `509 anime` already has an approved text; use it instead of "not configured".
+        shortcut = RESOURCE_SHORTCUT_TEXT.get("movie" if category == "movies" else category)
+        return shortcut or f"No {category} resource configured yet. Ask a moderator."
     description = str(item.get("description", ""))[:160]
     return (f"🇭🇹 **THE 509 — {category.upper()}**\n"
             f"{description}\n{url}\n"
             "⚠️ Only use trustworthy and lawful sources.")
 
-@bot.group(name="links", invoke_without_command=True)
-async def links_command(ctx):
-    status = "\n".join(
-        f"• {key}: {'available' if resource_url_valid(resource_links.get(key, {}).get('url', '')) else 'not configured'}"
+def resource_status_lines():
+    return "\n".join(
+        f"• {key}: {'not configured' if resource_reply(key).startswith('No ') else 'available'}"
         for key in RESOURCE_CATEGORIES
     )
+
+
+async def require_home_guild(ctx):
+    """Resource links are shared, so only The 509's managers may change them."""
+    if is_home_guild(ctx.guild):
+        return True
+    await ctx.send("Resource links can only be changed from The 509 server.")
+    return False
+
+
+@bot.group(name="links", invoke_without_command=True)
+async def links_command(ctx):
+    status = resource_status_lines()
     await ctx.send(
         "🇭🇹 **THE 509 — USEFUL LINKS**\n" + status +
         "\nTry bot anime, bot movies, bot football, etc.\n" +
@@ -1963,6 +2327,8 @@ async def links_command(ctx):
 @links_command.command(name="set")
 @commands.has_permissions(manage_guild=True)
 async def links_set(ctx, category: str, url: str):
+    if not await require_home_guild(ctx):
+        return
     category = category.casefold()
     if category not in RESOURCE_CATEGORIES or len(url) > 1200 or not resource_url_valid(url):
         await ctx.send("Use a valid category and HTTPS URL. See bot links.")
@@ -1978,6 +2344,8 @@ async def links_set(ctx, category: str, url: str):
 @links_command.command(name="remove")
 @commands.has_permissions(manage_guild=True)
 async def links_remove(ctx, category: str):
+    if not await require_home_guild(ctx):
+        return
     category = category.casefold()
     if category not in RESOURCE_CATEGORIES:
         await ctx.send("Unknown resource category.")
@@ -2013,72 +2381,132 @@ async def silent_command(ctx, mode: str = "on"):
     else:
         await ctx.send("Usage: 509 silent on | 509 silent off", delete_after=10)
 
-# Route content-commands to their proper destination, regardless of origin channel.
-# In particular, polls go to #polls and rank/profile output goes to #leaderboard.
-def sidebot_target_channel(guild, command_name):
-    if not guild:
-        return None
-    name = (command_name or "").casefold()
-    expected = ("polls" if name in ("poll", "create_poll") else
-                "leaderboard" if name in ("rank", "ranks", "leaderboard", "top", "profile") else None)
-    if not expected:
-        return None
-    return nextcord.utils.get(guild.text_channels, name=expected)
+# Commands whose result belongs in a dedicated channel.
+ROUTED_COMMANDS = {
+    "create poll": "polls",
+    "rank": "leaderboard", "ranks": "leaderboard", "leaderboard": "leaderboard",
+}
 
-@bot.event
-async def on_command(ctx):
-    name = ctx.command.name if ctx.command else ""
-    # Cleanup commands must retain their invocation until cleanup completes.
-    # Otherwise permission/API failures silently erase the request.
-    if ctx.guild and name not in ("clean", "clear"):
+
+@bot.before_invoke
+async def prepare_command_output(ctx):
+    """Tidy the invocation, then apply channel routing and silent mode.
+
+    This must be a before_invoke hook. nextcord gives on_command a *copy* of the
+    context, so replacing ctx.send there never affected the running command.
+    """
+    if not ctx.guild:
+        return
+    name = ctx.command.qualified_name
+    origin = ctx.channel
+    # clean deletes its own invocation; a `what` question should stay above its answer.
+    if name not in ("clean", "what"):
         try:
             await ctx.message.delete()
         except nextcord.DiscordException:
             pass
 
-    if ctx.command and ctx.command.qualified_name == "create poll":
-        name = "poll"
-    target = sidebot_target_channel(ctx.guild, name)
-    if ctx.guild and name in ("poll", "create_poll", "rank", "ranks", "leaderboard", "top", "profile") and target is None:
-        required = "#polls" if name in ("poll", "create_poll") else "#leaderboard"
-        await ctx.send(f"Cannot run this here: the destination channel {required} does not exist.")
-        raise commands.CheckFailure(f"Destination channel {required} missing")
-    if target and target.id != ctx.channel.id:
+    target = find_text_channel(ctx.guild, ROUTED_COMMANDS[name]) if name in ROUTED_COMMANDS else None
+    if target and target.id != origin.id:
         perms = target.permissions_for(ctx.guild.me)
-        if perms.view_channel and perms.send_messages:
-            original_send = ctx.send
+        # Without a usable destination the result stays where it was asked for.
+        if perms.view_channel and perms.send_messages and perms.embed_links and perms.attach_files:
+            announced = False
+
             async def routed_send(*args, **kwargs):
-                # Sending to the destination rather than the invoking channel.
+                nonlocal announced
                 kwargs.pop("reference", None)
                 kwargs.pop("mention_author", None)
-                return await target.send(*args, **kwargs)
+                sent = await target.send(*args, **kwargs)
+                if not announced:
+                    announced = True
+                    try:
+                        await origin.send(f"{ctx.author.mention} posted in {target.mention} ✅", delete_after=8)
+                    except nextcord.DiscordException:
+                        pass
+                return sent
             ctx.send = routed_send
-        else:
-            await ctx.send(f"SideBot cannot post in {target.mention}. Allow View Channel and Send Messages.")
-            raise commands.CheckFailure("Cannot post in destination channel")
-    # Silent mode is temporary for other commands; do not auto-delete a poll,
-    # rank card or leaderboard from its destination channel.
-    if ctx.author.id in silent_command_users and name not in (
-        "silent", "poll", "create_poll", "rank", "ranks", "leaderboard", "top", "profile"
-    ):
+            return
+
+    # Never auto-delete polls, rank cards or the leaderboard.
+    if ctx.author.id in silent_command_users and name != "silent" and name not in ROUTED_COMMANDS:
         original_send = ctx.send
+
         async def temporary_send(*args, **kwargs):
             kwargs.setdefault("delete_after", 10)
             return await original_send(*args, **kwargs)
         ctx.send = temporary_send
 
 
+@bot.event
+async def on_command_error(ctx, error):
+    """Always tell the member why a command did nothing."""
+    if isinstance(error, commands.CommandNotFound):
+        return
+    if ctx.command and ctx.command.has_error_handler():
+        return
+    root = ctx.command.root_parent or ctx.command if ctx.command else None
+    if ctx.guild and root and root.name in SECRET_COMMANDS:
+        # A mistyped password command must not stay visible.
+        try:
+            await ctx.message.delete()
+        except nextcord.DiscordException:
+            pass
+    if isinstance(error, commands.CommandInvokeError):
+        error = error.original
+
+    def pretty(names):
+        return ", ".join(n.replace("_", " ").title() for n in names)
+
+    usage = f"`bot {ctx.command.qualified_name} {ctx.command.signature}`".replace(" `", "`") if ctx.command else "`bot help`"
+    if isinstance(error, commands.NoPrivateMessage):
+        text = "That command only works in a server."
+    elif isinstance(error, commands.MissingPermissions):
+        text = f"You need **{pretty(error.missing_permissions)}** to do that."
+    elif isinstance(error, commands.BotMissingPermissions):
+        text = f"I need **{pretty(error.missing_permissions)}** to do that. Ask an admin."
+    elif isinstance(error, commands.CommandOnCooldown):
+        text = f"Slow down! Try again in {error.retry_after:.0f}s."
+    elif isinstance(error, commands.MemberNotFound):
+        text = "I couldn't find that member. Mention them with @."
+    elif isinstance(error, commands.ChannelNotFound):
+        text = "I couldn't find that channel. Mention it with #."
+    elif isinstance(error, commands.UserInputError):
+        text = f"Usage: {usage}"
+    elif isinstance(error, commands.CheckFailure):
+        text = "You can't use that command here."
+    elif isinstance(error, nextcord.Forbidden):
+        text = "Discord blocked that. Check my permissions and that my role is above the target role."
+    else:
+        text = "Something went wrong with that command. It's been logged."
+        trace = "".join(traceback.format_tb(error.__traceback__))
+        print(f"[command] {ctx.command} failed: {type(error).__name__}\n{trace}")
+        add_event(f"❌ {ctx.command} failed: {type(error).__name__}")
+    try:
+        await ctx.send(f"⚠️ {text}", delete_after=15 if ctx.guild else None)
+    except nextcord.DiscordException:
+        pass
+
+
+@bot.event
+async def on_application_command_error(interaction, error):
+    original = getattr(error, "original", error)
+    trace = "".join(traceback.format_tb(original.__traceback__))
+    print(f"[slash] failed: {type(original).__name__}\n{trace}")
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send("⚠️ Something went wrong. Try again in a moment.", ephemeral=True)
+        else:
+            await interaction.response.send_message("⚠️ Something went wrong. Try again in a moment.", ephemeral=True)
+    except nextcord.DiscordException:
+        pass
+
+
 # Restricted Dyno-style custom command templates. No eval or arbitrary {!command}.
 CUSTOM_COMMANDS_FILE = os.path.join(os.path.dirname(__file__), "custom_commands.json")
-def load_custom_commands():
-    try:
-        with open(CUSTOM_COMMANDS_FILE, encoding="utf-8") as handle:
-            value = json.load(handle)
-        return value.get("commands", {}) if isinstance(value, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-custom_commands = load_custom_commands()
+custom_commands = load_editable_json(CUSTOM_COMMANDS_FILE).get("commands")
+if not isinstance(custom_commands, dict):
+    custom_commands = {}
 
 def save_custom_commands():
     path = CUSTOM_COMMANDS_FILE + ".tmp"
@@ -2088,7 +2516,6 @@ def save_custom_commands():
 
 def render_custom_command(template, ctx, arguments):
     import secrets
-    from datetime import timezone
     from zoneinfo import ZoneInfo
     now = datetime.now(ZoneInfo("America/New_York"))
     member = ctx.author
@@ -2187,9 +2614,11 @@ async def custom_group(ctx):
     await ctx.send("Custom commands: 509 custom list | 509 custom add NAME | RESPONSE | 509 custom remove NAME")
 
 @custom_group.command(name="list")
+@commands.guild_only()
 async def custom_list(ctx):
     names = sorted(custom_commands.get(str(ctx.guild.id), {}))
-    await ctx.send("Custom triggers: " + (", ".join(names) if names else "(none)"))
+    for part in split_message("Custom triggers: " + (", ".join(names) if names else "(none)")):
+        await ctx.send(part)
 
 @custom_group.command(name="add")
 @commands.has_permissions(manage_guild=True)
@@ -2202,7 +2631,7 @@ async def custom_add(ctx, *, specification: str):
     if not re.fullmatch(r"[a-z0-9_-]{2,32}", name) or not 1 <= len(template) <= 1900:
         await ctx.send("Use a 2-32 character name and a response under 1900 characters.")
         return
-    if name in _REGISTERED_COMMANDS or name in ("509website", "custom") or bot.get_command(name):
+    if name == "509website" or bot.get_command(name):
         await ctx.send("This name is reserved by a built-in command.")
         return
     # Privileged operations must be implemented with permission-checked Python commands.
@@ -2288,7 +2717,7 @@ def safe_calculator_expression(expression):
 
 
 @bot.command(name="what")
-@commands.cooldown(1, 2, commands.BucketType.user)
+@commands.cooldown(1, 2, per_user)
 async def what_command(ctx, *, question: str = ""):
     """Use any SideBot prefix with what time/day/calculator."""
     from zoneinfo import ZoneInfo
@@ -2373,6 +2802,10 @@ async def what_command(ctx, *, question: str = ""):
         except (SyntaxError, ValueError, ZeroDivisionError, OverflowError):
             await ctx.send("Invalid calculation. Try: 509 what calculator 2+2")
         return
+    if question.strip():
+        # "what is the best formation?" is a question, not a lookup.
+        await answer_with_ai(ctx.message, f"what {question}")
+        return
     await ctx.send(
         "**What commands:**\n"
         "509 what calculator 2+2\n"
@@ -2402,87 +2835,33 @@ async def bot_use_manual(ctx, page: int = 1):
         f"📘 **THE 509 | SIDEBOT USER MANUAL**\n"
         f"**{heading}**  •  Page {page}/{len(pages)}\n\n"
         f"{instructions}\n\n"
-        f"**Next page:** `bot use {page + 1}`" if page < len(pages) else "**END OF MANUAL**"
+        + (f"**Next page:** `bot use {page + 1}`" if page < len(pages) else "**END OF MANUAL**")
     )
     await ctx.send(message, allowed_mentions=nextcord.AllowedMentions.none())
 
 
-@bot.command(name="list")
+@bot.command(name="list", aliases=["help", "commands"])
 async def list_commands(ctx):
-    """Show all registered SideBot commands and supported chat triggers."""
-    descriptions = {
-        "what": "Calculator, current time and date (example: 509 what calculator 2+2)",
-        "rank": "View your XP and rank, optionally mention a member",
-        "links": "Resource directory; moderators can set or remove URLs",
-        "silent": "Turn short-lived command replies on or off: 509 silent on/off",
-        "custom": "Manage Dyno-style custom command templates",
-        "anime": "Anime website",
-        "movies": "Movies and TV website",
-        "football": "Football and live sports website",
-        "manga": "Manga website",
-        "music": "Music website",
-        "clips": "Clips website",
-        "games": "Games website",
-        "leaderboard": "Top 10 members by XP (alias: top)",
-        "ranks": "View all rank thresholds",
-        "setupranks": "Create rank roles (Manage Roles required)",
-        "rankicons": "Set up native Discord role icons for equipped 509 badges (Boost Level 2)",
-        "badges": "Show unlocked/equipped rank badges and special 509 accolades",
-        "equipbadge": "Equip any rank badge you have unlocked",
-        "badge": "Manage special 509 achievement badges (Manage Roles required)",
-        "vault": "Private voice access: 509vault sends a private one-time code; enter it in server",
-        "ping": "Check bot latency and whether the live monitor is running",
-        "clean": "Delete messages (alias: clear; Manage Messages required)",
-        "create_role": "Create a Discord role (Manage Roles required)",
-        "create": "Create channel, thread, role (with permission flags), poll, or event. Use bot create for syntax.",
-        "dayone": "Set up private day-one channel with temporary or permanent password access",
-        "assign_role": "Assign a member role (Administrator required)",
-        "whoslive": "Check tracked TikTok, Twitch, and YouTube livestreams (website detection)",
-        "create_poll": "Post a poll (Manage Roles required)",
-        "assign_poll_role": "Assign role to yes voters (Manage Roles required)",
-        "invite": "Get SideBot's server invite information",
-        "send": "Send a message to a named channel (Manage Messages required)",
-        "join": "Join a voice channel",
-        "leave": "Leave a voice channel",
-        "list": "Show this command list",
-        "use": "Read the six-page SideBot instruction manual (bot use 1-6)",
-        "roleperms": "Show each role’s server permissions (Administrator only)",
-        "delete_role": "Delete an ordinary role (Manage Roles required)",
-        "create_access_role": "Create access role for a channel: bot create_access_role Name #channel",
-        "kick": "Kick a member, optionally with a reason",
-        "ban": "Ban a member, optionally with a reason",
-        "unban": "Unban by numeric user ID",
-    }
-    lines = ["**SideBot commands**", "Text prefixes: `509`, `bot`, `sidebot`, `bobot`, `side bot`, `!`", "Slash commands use `/` only when registered."]
-    for command in sorted(bot.commands, key=lambda item: item.name):
-        if command.hidden or command.name in ("help", "vault"):
-            continue
-        lines.append(f"`509 {command.name}`: {descriptions.get(command.name, command.help or 'Bot command')}")
-    lines.extend([
-        "",
-        "**Other triggers**",
-        "`509vault` (DM/server): Receive a single-use 6-digit code; post the code in server",
-        "`509 onboarding` (DM): Restart private onboarding, nickname then joining reason",
-        "New members: Private English/Creole welcome; join reasons Gaming, Just chatting, Both, Other",
-        "Live alerts: TikTok, Twitch, YouTube website checks every 10 min in #live-notifications",
-        "`#self-promote`: Post a username or profile URL to register your social accounts",
-        "`bot kiye la`: Mention online channel members",
-        "`bot saw util` / `bot kisa w itil`: Help in Haitian Creole",
-        "`bot what @member youtube`: Look up a saved social profile",
-        "`bot @member socials`: Show their saved social links",
-        "`@SideBot question` or `sidebot question`: AI conversation",
-        "`bot` / `sidebot` / `bobot`: Wake the bot",
-        "`gg`, `ggs`, `sak pase`: Casual responses",
-    ])
-    # Discord messages must remain below the 2000 character limit.
-    buffer = ""
-    for line in lines:
-        if len(buffer) + len(line) + 1 > 1900:
-            await ctx.send(buffer, allowed_mentions=nextcord.AllowedMentions.none())
-            buffer = ""
-        buffer += line + "\n"
-    if buffer:
-        await ctx.send(buffer, allowed_mentions=nextcord.AllowedMentions.none())
+    """Show SideBot's commands."""
+    await ctx.send(embed=build_help_embed(dm=ctx.guild is None))
+
+
+@bot.command(name="unlink")
+async def unlink_command(ctx, platform: str = "all"):
+    """Let members remove their own saved social links."""
+    if not ctx.guild:
+        return
+    platform = {"yt": "youtube", "insta": "instagram"}.get(platform.casefold(), platform.casefold())
+    record = social_links.get(str(ctx.guild.id), {}).get(str(ctx.author.id), {})
+    if platform != "all" and platform not in SOCIAL_HOSTS:
+        await ctx.send("Choose youtube, tiktok, twitch, instagram or all.")
+        return
+    removed = sorted(record) if platform == "all" else [platform] if platform in record else []
+    for name in removed:
+        record.pop(name, None)
+    if removed:
+        save_social_links()
+    await ctx.send(f"Removed: {', '.join(removed)}." if removed else "You have no saved link for that.")
 
 
 @bot.command(name="roleperms", aliases=["rolepermissions"])
@@ -2516,7 +2895,6 @@ def draw_rank_card(display_name, avatar_bytes, xp, placement, message_count=0, j
     """Render a personalized card inspired by the blue, red and silver 509 crest."""
     from io import BytesIO
     from PIL import Image, ImageDraw, ImageFont, ImageFilter
-    import math
 
     # Prefer the modular rank artwork when PNG assets are installed; retain
     # the legacy renderer as a safe fallback on Actions runners without assets.
@@ -2549,7 +2927,7 @@ def draw_rank_card(display_name, avatar_bytes, xp, placement, message_count=0, j
         try:
             return ImageFont.truetype(heavy if bold else regular, size)
         except OSError:
-            return ImageFont.load_default()
+            return ImageFont.load_default(size=size)
 
     # Dramatic split lighting and subtle digital streaks, matching the 509 artwork.
     for x in range(W):
@@ -2718,7 +3096,7 @@ def draw_rank_card(display_name, avatar_bytes, xp, placement, message_count=0, j
 
 
 @bot.command(name="rank")
-@commands.cooldown(1, 5, commands.BucketType.user)
+@commands.cooldown(1, 5, per_user)
 async def rank_command(ctx, member: nextcord.Member = None):
     if not ctx.guild:
         return
@@ -2771,6 +3149,7 @@ async def ranks_command(ctx):
 
 
 @tasks.loop(minutes=15)
+@resilient
 async def rank_role_monitor():
     """Reconcile XP rank roles, including after manual role edits or restarts."""
     for guild in bot.guilds:
@@ -2951,16 +3330,6 @@ async def on_message(message):
     if message.author.bot:
         return
 
-    # Vault commands are intentionally allowed in DMs. Route before generic DM
-    # command rejection and onboarding, without echoing any secret to a server.
-    if message.guild is None and re.match(r"^509\s+vault\s+(?:set|enter)\s+", message.content.strip(), re.I):
-        ctx = await bot.get_context(message)
-        if ctx.valid:
-            await bot.invoke(ctx)
-        else:
-            await message.channel.send("Vault command not recognized. Use 509 vault set SERVER_ID CODE or 509 vault enter SERVER_ID CODE.")
-        return
-
     # One-time Vault access: request a random code in DM or the server.
     vault_text = message.content.strip()
     if vault_text.casefold() == "509vault":
@@ -3044,37 +3413,6 @@ async def on_message(message):
     if message.guild and await handle_custom_trigger(message):
         return
 
-    if message.guild and message.content.strip().casefold() == "509website":
-        await message.channel.send(
-            "🌐 **How to Use FMHY**\n\n"
-            "1. Go to https://fmhy.net/\n"
-            "2. Use the 🔎 **Search** button at the top if you already know what you're looking for.\n"
-            "3. Otherwise, scroll through the categories:\n"
-            "   • 🎬 **Streaming**, movies, shows, and other video resources\n"
-            "   • 🍥 **Anime**, search 'anime' for anime-related resources\n"
-            "   • ⚽ **Sports**, search 'sports' or your sport\n"
-            "   • 🎮 **Gaming**, gaming-related resources\n"
-            "   • 📚 **Reading**, manga, comics, books, and more\n"
-            "4. Open the section you want and choose one of the listed resources.\n"
-            "5. If you're confused, open the **Beginners Guide** on the homepage.\n\n"
-            "⚠️ **Use trusted/legal sources and be careful with unfamiliar links, pop-ups, downloads, and ads.**",
-            allowed_mentions=nextcord.AllowedMentions.none(),
-        )
-        await message.channel.send(
-            "🇭🇹 **THE 509 — FOOTBALL**\n"
-            "⚽ Game day?\n"
-            "▶️ Watch here:\nhttps://fmhy.net/video#live-sports\n"
-            "🗣️ Talk about the match in #Lakay\n\n"
-            "1. Open the **Live Sports** page.\n"
-            "2. Scroll through the available website options.\n"
-            "3. Choose whichever service or link you prefer.\n"
-            "4. If one option does not work, go back and try another listed option.\n"
-            "5. Use the search feature on the site if you're looking for a specific sport or event.\n\n"
-            "⚠️ **Only use services that are legal in your location, and be careful with unfamiliar ads, pop-ups, downloads, or requests for personal information.**",
-            allowed_mentions=nextcord.AllowedMentions.none(),
-        )
-        return
-
     if message.content.strip().casefold() in (
         "bot kreyol pale", "sidebot kreyol pale", "bobot kreyol pale", "side bot kreyol pale"
     ):
@@ -3084,25 +3422,21 @@ async def on_message(message):
     if message.guild:
         record_message_count(message)
         await grant_message_xp(message)
-        if message.channel.name.lower() in SOCIAL_CHANNEL_NAMES:
-            links = discover_social_profiles(message.content)
+        if (channel_key(message.channel.name) in SOCIAL_CHANNEL_KEYS
+                and strip_text_prefix(message.content) is None):
+            explicit = bool(extract_social_links(message.content))
+            links = store_social_links(message.guild.id, message.author.id,
+                                       discover_social_profiles(message.content), explicit)
             if links:
-                guild_links = social_links.setdefault(str(message.guild.id), {})
-                guild_links.setdefault(str(message.author.id), {}).update(links)
-                save_social_links()
                 add_event(f"Saved social profiles for {message.author.display_name}: {', '.join(links)}")
-                # This channel is an automatic listener; no command prefix needed.
-                # A synthesized URL from a bare handle is a candidate, not a verified account.
-                raw = message.content.strip()
-                explicit_link = bool(re.search(r"https?://", raw, re.IGNORECASE))
-                platform_label = bool(re.match(r"^(?:youtube|yt|twitch|tiktok|instagram|insta)\\b", raw, re.I))
-                heading = ("**Saved your submitted profile link(s):**" if explicit_link else
-                           "**Found possible profile links for your username (not verified):**")
+                # A link guessed from a bare handle is a candidate, not a verified account.
+                heading = ("**Saved your profile link(s):**" if explicit else
+                           "**Saved possible links for that username (not verified):**")
                 lines = [f"**{p.title()}:** {url}" for p, url in links.items()]
                 await message.reply(
                     heading + "\n" + "\n".join(lines) +
-                    "\nSideBot will check supported YouTube, Twitch and TikTok accounts for livestreams. "
-                    "Instagram Live checks are not supported yet.",
+                    "\nI'll alert the server when you go live on YouTube, Twitch or TikTok. "
+                    "Wrong account? Post the full link, or use `bot unlink PLATFORM`.",
                     allowed_mentions=nextcord.AllowedMentions.none(),
                 )
                 return
@@ -3111,213 +3445,147 @@ async def on_message(message):
             await message.reply(answer, allowed_mentions=nextcord.AllowedMentions.none())
             return
 
-    # ── Three-stage mention pipeline ───────────────────────────
-    if message.guild and bot.user in message.mentions and not message.mention_everyone:
-        user_text = (
-            message.content
-            .replace(f"<@{bot.user.id}>", "")
-            .replace(f"<@!{bot.user.id}>", "")
-            .strip()
-        )
-        if not user_text:
-            return
-
-        # Stage 0 — command detection: never send commands to AI
-        if is_command_text(user_text):
-            if "kiye la" in user_text.lower():
-                online_members = [m.mention for m in message.channel.members
-                                  if m.status != nextcord.Status.offline and not m.bot]
-                await message.reply(
-                    " ".join(online_members) if online_members else "**Mwen pa jwen moun ki online.**"
-                )
-            else:
-                await bot.process_commands(message)
-            return
-
-        # Stage 1 — fast-path casual match (no API call)
-        casual_reply = casual_match(user_text)
-        if casual_reply:
-            if is_invite_response(casual_reply):
-                # Never show invite link in public server channels
-                add_event(f"🔗 Invite req (server, blocked) → {message.author.display_name}")
-                await message.reply(
-                    "🔒 Lyen envitasyon an pa disponib nan chanèl piblik.\n"
-                    "Mande yon admin sèvè, oswa voye m yon DM pou jwenn lyen an! 😄"
-                )
-            else:
-                resolved = resolve_reply(casual_reply, dm=False)
-                add_event(f"💬 Casual: '{normalize_text(user_text)[:24]}' → {message.author.display_name}")
-                await message.reply(resolved)
-            return
-
-        # Stage 2 — Groq AI fallback (server context — history isolated from DMs)
-        async with message.channel.typing():
-            try:
-                reply = await asyncio.to_thread(
-                    get_ai_response, message.author.id, user_text, "server"
-                )
-                add_event(f"🤖 AI reply to {message.author.display_name}")
-                await message.reply(reply)
-            except Exception as e:
-                err_trace = traceback.format_exc()
-                print(f"[AI server error] {e}\n{err_trace}")
-                add_event(f"❌ AI error: {type(e).__name__}: {str(e)[:80]}")
-                await message.reply("Desolé, mwen pa ka reponn kounye a. 😅")
-        return
-    # ──────────────────────────────────────────────────────────
-
-    # Handle DMs — three-stage pipeline
     if not message.guild:
-        if message.content.strip().casefold() in ("509 onboarding", "509 start onboarding", "restart onboarding"):
-            guild = next((g for g in bot.guilds if g.get_member(message.author.id)), None)
-            if guild is None:
-                await message.channel.send("I couldn't find your server membership.")
-                return
-            onboarding_state[message.author.id] = {"step": "nickname", "data": {}, "guild_id": guild.id}
-            save_onboarding_state()
-            await message.channel.send("What's your nickname? / Kijan w vle nou rele w nan server a?")
-            return
-        # Onboarding takes priority — never intercept mid-flow
-        if message.author.id in onboarding_state:
-            await handle_onboarding(message)
-            return
+        await handle_direct_message(message)
+        return
 
-        user_text = message.content.strip()
-        if not user_text:
-            return
-
-        if contains_discord_server_invite(user_text):
-            await message.channel.send(
-                f"Want to add SideBot to your server? Use my official invite link:\n{INVITE_URL}"
-            )
-            return
-
-        # Stage 0 — commands in DMs: invite shows the link; everything else is server-only
-        if is_command_text(user_text):
-            s = normalize_text(user_text)
-            for pfx in ("bot ", "side bot ", "!"):
-                if s.startswith(pfx):
-                    s = s[len(pfx):]
-                    break
-            cmd = s.split()[0] if s.split() else ""
-            if cmd == "invite":
-                await message.channel.send(
-                    f"👋 **Ou vle ajoute SideBot nan pwòp sèvè pa w?**\n"
-                    f"Klike sou lyen sa a pou invite m:\n{INVITE_URL}"
-                )
+    text = message.content.strip()
+    mentioned = bot.user in message.mentions and not message.mention_everyone
+    if mentioned:
+        text = re.sub(rf"<@!?{bot.user.id}>", "", text).strip()
+        prompt = strip_text_prefix(text) or text
+    else:
+        wake = re.match(r"^(?:509|side bot|sidebot|bobot|bot)(?:\s+(.*))?$", text, flags=re.I | re.S)
+        if wake is None:
+            if text.startswith("!"):
+                await bot.process_commands(message)
             else:
-                await message.channel.send(
-                    "⚠️ Kòmand sa a sèlman travay nan yon chanèl sèvè — pa nan DM. "
-                    "Eseye l nan sèvè a! 🎮"
-                )
-            return
-
-        # Stage 1 — casual fast-path (covers help, invite, greetings, etc.)
-        casual_reply = casual_match(user_text)
-        if casual_reply:
-            resolved = resolve_reply(casual_reply, dm=True)  # DMs: invite link allowed
-            add_event(f"💬 DM casual: '{normalize_text(user_text)[:24]}' → {message.author.name}")
-            await message.channel.send(resolved)
-            return
-
-        # Stage 2 — Groq AI fallback (DM context — history isolated from server mentions)
-        async with message.channel.typing():
-            try:
-                reply = await asyncio.to_thread(
-                    get_ai_response, message.author.id, user_text, "dm"
-                )
-                add_event(f"🤖 DM AI reply to {message.author.name}")
-                await message.channel.send(reply)
-            except Exception as e:
-                err_trace = traceback.format_exc()
-                print(f"[AI DM error] {e}\n{err_trace}")
-                add_event(f"❌ DM AI error: {type(e).__name__}: {str(e)[:80]}")
-                await message.channel.send("Desolé, mwen pa ka reponn kounye a. 😅")
-        return
-
-    content = message.content.lower()
-    # Normalize the aliases for older inline commands and help triggers.
-    for alias in ("509 ", "side bot ", "sidebot ", "bobot "):
-        if content.startswith(alias):
-            content = "bot " + content[len(alias):]
-            break
-
-    if (
-    content.startswith("bot saw util") or
-    content.startswith("bot kisa w itil") or
-    content.startswith("bot kisa w util") or
-    content.startswith("bot sa w itil") or
-    content.startswith("bot sa w util") or
-    content.startswith("bot kisa ou itil") or
-    content.startswith("bot kisa ou util") or
-    content.startswith("bot sa ou itil") or
-    content.startswith("bot sa ou util") or
-    content.startswith("bot ki sa w itil") or
-    content.startswith("bot ki sa w util") or
-    content.startswith("bot ki sa ou itil") or
-    content.startswith("bot ki sa ou util") or
-    content.startswith("bot ki sa w fè") or
-    content.startswith("bot ki sa ou fè") or
-    content.startswith("bot ki sa w ka fè") or
-    content.startswith("bot ki sa ou ka fè") or
-    content.startswith("bot sa w ka fè") or
-    content.startswith("bot sa ou ka fè") or
-    content.startswith("bot kisa w ka fè") or
-    content.startswith("bot kisa ou ka fè") or
-    content.startswith("bot kisa w fe") or
-    content.startswith("bot kisa ou fe") or
-    content.startswith("bot ki sa w fe") or
-    content.startswith("bot ki sa ou fe") or
-    content.startswith("bot ki sa w ka fe") or
-    content.startswith("bot ki sa ou ka fe") or
-    content.startswith("bot sa w ka fe") or
-    content.startswith("bot sa ou ka fe") or
-    content.startswith("bot kisa w ka fe") or
-    content.startswith("bot kisa ou ka fe") or
-    content.startswith("bot ki sa w itil pou") or
-    content.startswith("bot ki sa ou itil pou") or
-    content.startswith("bot sa w itil pou") or
-    content.startswith("bot sa ou itil pou") or
-    content.startswith("bot sa w fe") or
-    content.startswith("bot sa ou fe")
-):
-
-        await send_how_to(message.channel)
-        return
-
-    if "bot kiye la" in content:
-        online_members = [member.mention for member in message.channel.members
-                          if member.status != nextcord.Status.offline and not member.bot]
-        await message.channel.send(
-            " ".join(online_members) if online_members else "**Mwen pa jwen moun ki online.**"
-        )
-        return
-
-    # Registered commands take precedence. Unknown wake-word messages use AI.
-    wake = re.match(r"^(?:509|side bot|sidebot|bobot|bot)(?:\s+(.*))?$",
-                    message.content.strip(), flags=re.IGNORECASE | re.DOTALL)
-    if wake:
-        ctx = await bot.get_context(message)
-        if ctx.valid:
-            await bot.invoke(ctx)
+                await greet_unprompted(message, text)
             return
         prompt = (wake.group(1) or "").strip()
-        if not prompt:
-            await message.reply("I'm here! Ask me something or try `bot rank`.")
-            return
-        async with message.channel.typing():
-            try:
-                reply = await asyncio.to_thread(get_ai_response, message.author.id, prompt, "server")
-                await message.reply(reply, allowed_mentions=nextcord.AllowedMentions.none())
-            except Exception as exc:
-                print(f"[Wake word AI error] {exc}\n{traceback.format_exc()}")
-                await message.reply("I can't answer right now. Try again shortly.")
+
+    if not prompt:
+        await message.reply("I'm here! Ask me something, or try `bot help`.")
+        return
+    if prompt.casefold().startswith("kiye la"):
+        await send_online_members(message)
+        return
+    if normalize_text(prompt).startswith(CREOLE_HELP_TRIGGERS):
+        await message.channel.send(CREOLE_HELP)
         return
 
-    await bot.process_commands(message)
+    # 1. commands   2. canned casual replies   3. AI
+    ctx = await bot.get_context(message)
+    if is_real_command(ctx):
+        await bot.invoke(ctx)
+        return
+    casual = casual_match(prompt)
+    if casual:
+        await send_casual(message, casual)
+        return
+    await answer_with_ai(message, prompt)
 
-# Check YouTube less often to conserve its search quota.
-_youtube_last_checked = {}
+
+async def greet_unprompted(message, text):
+    """Answer "sak pase" and "gg" without a mention, at most once per 10 s per channel."""
+    norm = normalize_text(text)
+    if norm not in UNPROMPTED_CASUAL:
+        return
+    now = time.monotonic()
+    if now - _unprompted_last.get(message.channel.id, float("-inf")) < UNPROMPTED_COOLDOWN_SECONDS:
+        return
+    _unprompted_last[message.channel.id] = now
+    await message.reply(random.choice(casual_responses[norm]), mention_author=False)
+
+
+async def send_online_members(message):
+    """List who is online. Rendered as mentions, but nobody gets pinged."""
+    # Threads have no member permissions list, so use their parent channel.
+    channel = getattr(message.channel, "parent", None) or message.channel
+    online = [m.mention for m in channel.members
+              if m.status != nextcord.Status.offline and not m.bot]
+    if not online:
+        await message.channel.send("Nobody else looks online right now.")
+        return
+    more = f" and {len(online) - 50} more" if len(online) > 50 else ""
+    await message.channel.send(
+        f"🟢 **Online ({len(online)}):** " + " ".join(online[:50]) + more,
+        allowed_mentions=nextcord.AllowedMentions.none(),
+    )
+
+
+async def handle_direct_message(message):
+    """DM order: commands, onboarding, invite, canned replies, then AI."""
+    text = message.content.strip()
+    if not text:
+        return
+    if text.casefold() in ("509 onboarding", "509 start onboarding", "restart onboarding"):
+        guild = next((g for g in sorted(bot.guilds, key=lambda g: not is_home_guild(g))
+                      if g.get_member(message.author.id)), None)
+        if guild is None:
+            await message.channel.send("I couldn't find your server membership.")
+            return
+        onboarding_state[message.author.id] = {
+            "step": "nickname", "data": {}, "guild_id": guild.id, "started": time.time(),
+        }
+        save_onboarding_state()
+        await message.channel.send("What's your nickname? / Kijan w vle nou rele w nan server a?")
+        return
+
+    # Commands come before onboarding. Otherwise a password command sent during
+    # onboarding would be stored as a nickname and posted to #member-info.
+    ctx = await bot.get_context(message)
+    if is_real_command(ctx):
+        root = ctx.command.root_parent or ctx.command
+        if root.name in DM_COMMANDS:
+            await bot.invoke(ctx)
+        else:
+            await message.channel.send(f"`{root.name}` only works in the server, not in DMs. 🎮")
+        return
+    if onboarding_active(message.author.id):
+        await handle_onboarding(message)
+        return
+    if contains_discord_server_invite(text):
+        await message.channel.send("I can't join through a server invite.\n" + invite_text())
+        return
+    prompt = strip_text_prefix(text) or text
+    casual = casual_match(prompt)
+    if casual:
+        await send_casual(message, casual)
+        return
+    await answer_with_ai(message, prompt)
+
+
+CREOLE_HELP_TRIGGERS = tuple(
+    f"{start} {who} {verb}"
+    for start in ("saw", "sa", "kisa", "ki sa") for who in ("w", "ou")
+    for verb in ("itil", "util", "fe", "ka fe")
+) + ("saw util", "saw itil", "saw ka fe")
+CREOLE_HELP = (
+    "**Kijan pou itilize SideBot**\n"
+    "`bot rank`: wè nivo ak XP ou\n"
+    "`bot leaderboard`: 10 premye manm yo\n"
+    "`bot kiye la`: ki moun ki sou liy\n"
+    "`bot whoslive`: ki moun ki ap fè live\n"
+    "`bot links`: anime, fim, foutbòl ak lòt lyen\n"
+    "`bot create poll A | B | C`: fè yon sondaj\n"
+    "`@SideBot kesyon ou`: pale avè m, an kreyòl si w vle\n"
+    "`bot help`: tout kòmand yo"
+)
+
+
+class QuietLogger:
+    """yt-dlp prints every offline channel as an error otherwise."""
+    def debug(self, _message): pass
+    def info(self, _message): pass
+    def warning(self, _message): pass
+    def error(self, _message): pass
+
+
+# yt-dlp reports an offline channel by raising. Treating that as "unknown" kept
+# the first alert marked active forever, so later streams were never announced.
+OFFLINE_ERRORS = re.compile(
+    r"not currently live|is offline|does not exist|HTTP Error 404|will begin in|premieres in", re.I)
 
 
 def check_public_live_page(platform, profile_url):
@@ -3348,6 +3616,7 @@ def check_public_live_page(platform, profile_url):
             "quiet": True, "no_warnings": True, "skip_download": True,
             "extract_flat": False, "ignoreerrors": False,
             "socket_timeout": 12, "retries": 0, "playlistend": 1,
+            "logger": QuietLogger(),
         }) as extractor:
             info = extractor.extract_info(target, download=False)
         if not isinstance(info, dict):
@@ -3362,12 +3631,10 @@ def check_public_live_page(platform, profile_url):
             return (False, None)
         return None
     except Exception as exc:
-        print(f"[live] {platform} website extraction unavailable: {type(exc).__name__}: {str(exc)[:180]}")
+        if OFFLINE_ERRORS.search(str(exc)):
+            return (False, None)
+        print(f"[live] {platform} check unavailable: {type(exc).__name__}")
         return None
-
-
-def check_youtube_live(profile_url):
-    return check_public_live_page("youtube", profile_url)
 
 
 def profile_username(platform, url):
@@ -3382,17 +3649,23 @@ def profile_username(platform, url):
     return None
 
 
+LIVE_CHANNEL_NAMES = ("live-notifications", "live-notification", "notifications", "notification",
+                      "live-alerts", "live")
+_live_channel_warned = set()
+
+
+def live_channel(guild):
+    channel = find_text_channel(guild, *LIVE_CHANNEL_NAMES)
+    return channel if channel and channel.permissions_for(guild.me).send_messages else None
+
+
 async def notify_live(guild, name, platform, link):
-    channel = next(
-        (c for c in guild.text_channels if c.name.lower() == "live-notifications"),
-        None,
-    )
+    channel = live_channel(guild)
     if not channel:
-        print(f"No notification channel in {guild.name}; skipped {platform} alert")
         return False
     try:
         await channel.send(
-            f"🔴 Hey, **{name}** is live on **{platform.title()}**!\n{link}",
+            f"🔴 Hey, **{nextcord.utils.escape_markdown(name)}** is live on **{platform.title()}**!\n{link}",
             allowed_mentions=nextcord.AllowedMentions.none(),
         )
         return True
@@ -3401,85 +3674,93 @@ async def notify_live(guild, name, platform, link):
         return False
 
 
+def live_targets(guild):
+    """(identity, display name, platform, url) for every account tracked in a server."""
+    targets = []
+    if is_home_guild(guild):
+        # tiktok_users.txt and twitch_users.txt belong to The 509.
+        targets += [(f"twitch:{u.lower()}", u, "twitch", f"https://www.twitch.tv/{u}")
+                    for u in sorted(bot.twitch_usernames)]
+        targets += [(f"tiktok:{u.lower()}", u, "tiktok", f"https://www.tiktok.com/@{u}/live")
+                    for u in sorted(bot.tiktok_usernames)]
+    for user_id, links in social_links.get(str(guild.id), {}).items():
+        member = guild.get_member(int(user_id))
+        if member is None:
+            continue  # left the server
+        for platform in ("twitch", "tiktok", "youtube"):
+            if links.get(platform):
+                targets.append((f"{platform}:member:{user_id}", member.display_name, platform, links[platform]))
+    return targets
+
+
+def check_live(platform, url):
+    """(True, link) live, (False, None) offline, None unknown. Blocking."""
+    if platform == "tiktok":
+        username = profile_username("tiktok", url)
+        return check_tiktok_live(username) if username else None
+    return check_public_live_page(platform, url)
+
+
+async def check_targets(targets):
+    """Check accounts a few at a time without blocking Discord."""
+    gate = asyncio.Semaphore(3)
+
+    async def one(target):
+        async with gate:
+            return target, await asyncio.to_thread(check_live, target[2], target[3])
+    return await asyncio.gather(*(one(target) for target in targets))
+
+
+_offline_streak = {}
+OFFLINE_CHECKS_TO_CLEAR = 2  # one failed read must not cause a duplicate alert
+
+
 @tasks.loop(minutes=10)
+@resilient
 async def check_live_status():
     global last_check_time
-    print("Running live status check...")
-    print("[live] Public website checks enabled for TikTok, YouTube and Twitch; no API credentials required")
-    current = set()
-    checked = set()
-    # Old manually tracked accounts also remain supported in each server.
+    counts = {"live": 0, "offline": 0, "unknown": 0}
+    seen = set()
     for guild in bot.guilds:
-        targets = []
-        for username in bot.twitch_usernames:
-            targets.append((f"twitch:{username.lower()}", username, "twitch",
-                            f"https://www.twitch.tv/{username}"))
-        for username in bot.tiktok_usernames:
-            targets.append((f"tiktok:{username.lower()}", username, "tiktok",
-                            f"https://www.tiktok.com/@{username}/live"))
-        for user_id, links in social_links.get(str(guild.id), {}).items():
-            member = guild.get_member(int(user_id))
-            name = member.display_name if member else f"User {user_id}"
-            for platform in ("twitch", "tiktok", "youtube"):
-                if links.get(platform):
-                    targets.append((f"{platform}:member:{user_id}", name, platform, links[platform]))
-
-        print(f"[live] {guild.name}: targets={len(targets)}, notification channel={any(c.name.lower() == 'live-notifications' for c in guild.text_channels)}")
-        for identity, name, platform, url in targets:
+        targets = live_targets(guild)
+        if targets and not live_channel(guild):
+            if guild.id not in _live_channel_warned:
+                _live_channel_warned.add(guild.id)
+                print(f"[live] {guild.name}: create a #live-notifications channel to get alerts")
+        for (identity, name, platform, _), result in await check_targets(targets):
             key = f"{guild.id}:{identity}"
-            if key in checked:
-                continue
-            checked.add(key)
-            result = None
-            if platform == "youtube":
-                result = await asyncio.to_thread(check_youtube_live, url)
-            elif platform == "twitch":
-                username = profile_username(platform, url)
-                if username:
-                    result = await asyncio.to_thread(check_twitch_live, username)
-            elif platform == "tiktok":
-                username = profile_username(platform, url)
-                if username:
-                    result = await asyncio.to_thread(check_tiktok_live, username)
-            print(f"[live] {platform} {name}: {('LIVE' if result[0] else 'offline') if result is not None else 'UNKNOWN'}")
-            # Unknown result must not reset a prior live announcement.
+            seen.add(key)
             if result is None:
-                if key in announced_live_sessions:
-                    current.add(key)
+                counts["unknown"] += 1
                 continue
             is_live, link = result
-            if is_live:
-                current.add(key)
-                if key not in announced_live_sessions:
-                    if await notify_live(guild, name, platform, link):
-                        announced_live_sessions.add(key)
-                        save_announced_sessions()
-                        add_event(f"{name} live on {platform} in {guild.name}")
-    offline = announced_live_sessions - current
-    if offline:
-        announced_live_sessions.difference_update(offline)
+            if not is_live:
+                counts["offline"] += 1
+                _offline_streak[key] = _offline_streak.get(key, 0) + 1
+                if key in announced_live_sessions and _offline_streak[key] >= OFFLINE_CHECKS_TO_CLEAR:
+                    announced_live_sessions.discard(key)
+                    save_announced_sessions()
+                    add_event(f"{name} went offline on {platform}")
+                continue
+            counts["live"] += 1
+            _offline_streak.pop(key, None)
+            if key not in announced_live_sessions and await notify_live(guild, name, platform, link):
+                announced_live_sessions.add(key)
+                save_announced_sessions()
+                add_event(f"{name} live on {platform} in {guild.name}")
+    # Forget accounts nobody tracks anymore, only for servers we can see.
+    connected = {str(guild.id) for guild in bot.guilds}
+    stale = {key for key in announced_live_sessions - seen if key.split(":", 1)[0] in connected}
+    if stale:
+        announced_live_sessions.difference_update(stale)
         save_announced_sessions()
     last_check_time = datetime.now().strftime("%H:%M:%S")
-    print("Live status check complete.")
+    print(f"[live] checked {sum(counts.values())}: {counts}")
 
 
-def get_twitch_access_token():
-    url = "https://id.twitch.tv/oauth2/token"
-    params = {
-        "client_id": TWITCH_CLIENT_ID,
-        "client_secret": TWITCH_CLIENT_SECRET,
-        "grant_type": "client_credentials"
-    }
-    try:
-        response = requests.post(url, data=params, timeout=10)
-        response.raise_for_status()
-        return response.json().get("access_token")
-    except (requests.RequestException, ValueError) as e:
-        print(f"Twitch authentication failed: {e}")
-        return None
-
-def check_twitch_live(username, access_token=None):
-    return check_public_live_page("twitch", f"https://www.twitch.tv/{username}")
+@check_live_status.before_loop
+async def check_live_status_ready():
+    await bot.wait_until_ready()
 
 
 def check_tiktok_live(username):
@@ -3504,7 +3785,6 @@ def check_tiktok_live(username):
             },
             allow_redirects=True,
         )
-        print(f"TikTok [{username}] status={response.status_code} final_url={response.url[:100]}")
         if response.status_code != 200:
             return None
 
@@ -3514,30 +3794,22 @@ def check_tiktok_live(username):
         # TikTok uses both plain and JSON-escaped status markers depending on the page.
         match = re.search(r'(?:\\"|")liveRoomStatus(?:\\"|")\s*:\s*(\d+)', text)
         if not match:
-            print(f"TikTok [{username}] liveRoomStatus not found; status UNKNOWN (no alert)")
             return check_public_live_page("tiktok", url)
         status = int(match.group(1))
-        # Known live statuses are positive; do not treat missing data as offline.
-        is_live = status > 0
-        print(f"TikTok [{username}] liveRoomStatus={status} is_live={is_live}")
+        is_live = status not in (0, 4)  # 4 = the stream has finished
         return (True, url) if is_live else (False, None)
     except Exception as e:
-        print(f"TikTok check error for {username}: {e}")
+        print(f"[live] tiktok check unavailable: {type(e).__name__}")
         return None
 
-async def send_live_notification(message):
-    for guild in bot.guilds:
-        live_channel = nextcord.utils.get(guild.channels, name="live")
-        if live_channel:
-            await live_channel.send(message)
-
 @bot.command(name="ping")
-@commands.cooldown(1, 10, commands.BucketType.user)
+@commands.cooldown(1, 10, per_user)
 async def ping(ctx):
     """Check Discord gateway latency and monitoring status."""
     latency = round(bot.latency * 1000)
     monitor = "active" if check_live_status.is_running() else "inactive"
-    await ctx.send(f"🏓 Pong! {latency} ms | Live monitor: {monitor}")
+    note = "" if not ctx.guild or live_channel(ctx.guild) else " (no #live-notifications channel here, so no alerts)"
+    await ctx.send(f"🏓 Pong! {latency} ms | Live monitor: {monitor}{note}")
 
 
 @bot.command(name="clean", aliases=["clear"])
@@ -3546,7 +3818,7 @@ async def ping(ctx):
 async def clean(ctx, amount: int = 50):
     """Delete N preceding non-pinned messages plus the invocation and notice."""
     if not 1 <= amount <= 100:
-        await ctx.send("**Chwazi yon kantite ant 1 ak 100.**", delete_after=5)
+        await ctx.send("Choose a number between 1 and 100.", delete_after=5)
         return
     if not ctx.guild:
         await ctx.send("Use this command in a server channel.", delete_after=5)
@@ -3685,8 +3957,11 @@ async def dayone_setup(ctx, channel: nextcord.TextChannel):
 @dayone_group.command(name="set")
 async def dayone_set(ctx, guild_id: int, kind: str, *, password: str):
     if ctx.guild:
-        await ctx.message.delete() if ctx.channel.permissions_for(ctx.guild.me).manage_messages else None
-        await ctx.author.send("For security, set passwords only in my DMs.")
+        # prepare_command_output already deleted the public message.
+        try:
+            await ctx.author.send("For security, set passwords only in my DMs.")
+        except nextcord.DiscordException:
+            pass
         return
     guild = bot.get_guild(guild_id)
     if not guild:
@@ -3701,7 +3976,6 @@ async def dayone_set(ctx, guild_id: int, kind: str, *, password: str):
         await ctx.send("Use permanent or temporary, with a password between 8 and 128 characters.")
         return
     import secrets
-    import time
     salt = secrets.token_hex(16)
     entry = dayone_entry(guild.id)
     entry["codes"][kind] = {
@@ -3715,7 +3989,7 @@ async def dayone_set(ctx, guild_id: int, kind: str, *, password: str):
 
 
 @dayone_group.command(name="verify")
-@commands.cooldown(4, 600, commands.BucketType.user)
+@commands.cooldown(4, 600, per_user)
 async def dayone_verify(ctx, guild_id: int, *, password: str):
     if ctx.guild:
         try:
@@ -3727,7 +4001,6 @@ async def dayone_verify(ctx, guild_id: int, *, password: str):
         except nextcord.DiscordException:
             pass
         return
-    import time
     guild = bot.get_guild(guild_id)
     member = guild.get_member(ctx.author.id) if guild else None
     entry = dayone_data.get(str(guild_id))
@@ -3767,8 +4040,8 @@ async def dayone_verify(ctx, guild_id: int, *, password: str):
 
 
 @tasks.loop(minutes=5)
+@resilient
 async def dayone_expiry_check():
-    import time
     dirty = False
     now = time.time()
     for guild_id, entry in list(dayone_data.items()):
@@ -3920,6 +4193,7 @@ async def vault_setup(ctx, channel: nextcord.VoiceChannel):
     )
 
 @vault_group.command(name="enter")
+@commands.cooldown(4, 600, per_user)
 async def vault_enter(ctx, guild_id: int, *, code: str):
     """Private code entry: DM SideBot '509 vault enter SERVER_ID CODE'."""
     if ctx.guild:
@@ -3985,6 +4259,11 @@ async def on_voice_state_update(member, before, after):
         await _vault_remove_access(member, "One-time Vault session ended")
 
 # Slash-command-first interface for member-facing SideBot features.
+@bot.slash_command(name="help", description="Show SideBot's commands")
+async def help_slash(interaction: nextcord.Interaction):
+    await interaction.response.send_message(embed=build_help_embed(dm=interaction.guild is None), ephemeral=True)
+
+
 @bot.slash_command(name="rank", description="Show your SideBot rank card")
 async def rank_slash(
     interaction: nextcord.Interaction,
@@ -4090,15 +4369,16 @@ async def freegames_slash(interaction: nextcord.Interaction):
         if not link.startswith("https://www.gamerpower.com/"):
             link = "https://www.gamerpower.com/"
         rows.append(f"**{title}** — {platforms}\n{link}")
-    message = "🎮 **ACTIVE FREE GAMES**\n\n" + "\n\n".join(rows)
-    await interaction.followup.send(message[:1950], ephemeral=True)
+    message = "🎮 **ACTIVE FREE GAMES**"
+    for row in rows:
+        if len(message) + len(row) > 1900:
+            break
+        message += "\n\n" + row
+    await interaction.followup.send(message, ephemeral=True)
 
 @bot.slash_command(name="links", description="Show The 509 resource directory")
 async def links_slash(interaction: nextcord.Interaction):
-    status = "\n".join(
-        f"• **{key}** — {'available' if resource_url_valid(resource_links.get(key, {}).get('url', '')) else 'not configured'}"
-        for key in RESOURCE_CATEGORIES
-    )
+    status = resource_status_lines()
     await interaction.response.send_message("🇭🇹 **THE 509 — USEFUL LINKS**\n" + status, ephemeral=True)
 
 def _resource_slash_factory(category):
@@ -4272,7 +4552,7 @@ async def create_role_sub(ctx, *, details: str):
 
 
 @create_group.command(name="poll")
-@commands.cooldown(1, 30, commands.BucketType.user)
+@commands.cooldown(1, 30, per_user)
 @commands.bot_has_permissions(send_messages=True, add_reactions=True)
 async def create_poll_sub(ctx, *, options: str):
     """Example: bot create poll Messi | Ronaldo | X"""
@@ -4298,7 +4578,6 @@ async def create_poll_sub(ctx, *, options: str):
 @commands.bot_has_permissions(manage_events=True)
 async def create_event_sub(ctx, *, details: str):
     """TITLE | YYYY-MM-DD HH:MM UTC | MINUTES | #voice-channel"""
-    from datetime import timezone, timedelta
     fields = [x.strip() for x in details.split("|")]
     if len(fields) != 4 or not fields[0] or len(fields[0]) > 100:
         await ctx.send(
@@ -4333,28 +4612,52 @@ async def create_event_sub(ctx, *, details: str):
         await ctx.send(f"Couldn't create event: {exc}")
 
 
+def role_assignment_problem(ctx, role):
+    """Explain why this role can't be handed out by this member, or None."""
+    if role.is_default() or role.managed:
+        return "That role is managed by Discord or an integration."
+    if role.permissions.administrator:
+        return "I don't hand out Administrator roles."
+    if role >= ctx.guild.me.top_role:
+        return "Move my role above that role first."
+    if ctx.author.id != ctx.guild.owner_id and role >= ctx.author.top_role:
+        return "That role is equal to or above yours."
+    return None
+
+
 @bot.command(name="create_role")
 @commands.has_permissions(manage_roles=True)
-async def create_role(ctx, role_name: str):
-    role = nextcord.utils.get(ctx.guild.roles, name=role_name)
-    if role:
-        await ctx.send(f"**Wòl '{role_name}' deja egziste.**")
+@commands.bot_has_permissions(manage_roles=True)
+async def create_role(ctx, *, role_name: str):
+    role_name = role_name.strip().strip('"')
+    if not 1 <= len(role_name) <= 90:
+        await ctx.send("Role names must be 1 to 90 characters.")
         return
-    new_role = await ctx.guild.create_role(name=role_name, color=nextcord.Color(random.randint(0, 0xFFFFFF)))
-    await ctx.send(f"**Wòl '{role_name}' kreye avèk siksè!**")
+    if nextcord.utils.get(ctx.guild.roles, name=role_name):
+        await ctx.send(f"The role **{nextcord.utils.escape_markdown(role_name)}** already exists.")
+        return
+    await ctx.guild.create_role(
+        name=role_name, permissions=nextcord.Permissions.none(),
+        color=nextcord.Color(random.randint(0, 0xFFFFFF)), reason=f"Requested by {ctx.author}",
+    )
+    await ctx.send(f"Created the role **{nextcord.utils.escape_markdown(role_name)}**.")
+
 
 @bot.command(name="assign_role")
 @commands.has_permissions(administrator=True)
+@commands.bot_has_permissions(manage_roles=True)
 async def assign_role(ctx, member: nextcord.Member, *, role_name: str):
     role = nextcord.utils.get(ctx.guild.roles, name=role_name)
     if not role:
-        await ctx.send(f"**Mwen pa ka jwenn wòl '{role_name}'**")
+        await ctx.send(f"I can't find a role named **{nextcord.utils.escape_markdown(role_name)}**.")
         return
-    try:
-        await member.add_roles(role)
-        await ctx.send(f"**Mwen bay {member.mention} Wòl '{role.name}' avèk siksè.**")
-    except Exception as e:
-        await ctx.send(f"**Pa posib bay wòl sa a. Erè: {e}**")
+    problem = role_assignment_problem(ctx, role)
+    if problem:
+        await ctx.send(problem)
+        return
+    await member.add_roles(role, reason=f"Requested by {ctx.author}")
+    await ctx.send(f"Gave **{nextcord.utils.escape_markdown(role.name)}** to {member.mention}.")
+
 
 def can_moderate_target(ctx, member):
     """Protect owner, administrators, equal hierarchy, and the caller."""
@@ -4386,7 +4689,7 @@ async def delete_role_command(ctx, *, role_name: str):
     ):
         await ctx.send("Role hierarchy prevents deletion.")
         return
-    if role.name.startswith("Rank | "):
+    if role.name.startswith(("Rank | ", RANK_BADGE_ROLE_PREFIX)):
         await ctx.send("Rank roles are managed by SideBot. They cannot be deleted here.")
         return
     try:
@@ -4459,144 +4762,134 @@ async def unban_member_command(ctx, user_id: int):
 
 
 @bot.command(name="whoslive")
+@commands.cooldown(1, 30, per_guild)
 async def whoslive(ctx):
-    live_users = []
-    access_token = get_twitch_access_token()
-    for username in bot.twitch_usernames:
-        is_live, link = check_twitch_live(username, access_token)
-        if is_live:
-            live_users.append(f"**{username}** is live on Twitch: {link}")
+    """Check every tracked account in this server right now."""
+    if not ctx.guild:
+        return
+    targets = live_targets(ctx.guild)
+    if not targets:
+        await ctx.send("No accounts tracked yet. Post your channel link in #self-promote.")
+        return
+    async with ctx.typing():
+        results = await check_targets(targets)
+    live = [f"🔴 **{nextcord.utils.escape_markdown(name)}** on {platform.title()}: {result[1]}"
+            for (_, name, platform, _), result in results if result and result[0]]
+    unknown = sum(result is None for _, result in results)
+    text = "\n".join(live) if live else "Nobody is live right now."
+    if unknown:
+        text += f"\n-# Couldn't check {unknown} of {len(results)} accounts."
+    for part in split_message(text):
+        await ctx.send(part)
 
-    for username in bot.tiktok_usernames:
-        is_live, link = check_tiktok_live(username)
-        if is_live:
-            live_users.append(f"**{username}** is live on TikTok: {link}")
 
-    await ctx.send("\n".join(live_users) if live_users else "**Mwen pa jwenn pèsonn ki ap viv kounye a.**")
-
-async def send_how_to(ctx):
-    await ctx.send(
-        "**Kijan w ka itilizem:**\n"
-        "1. **bot call [users]** - Rele youn oswa plizyè moun.\n"
-        "2. **bot call [users] for [activity]** - Pou yon bagay spesifik.\n"
-        "3. **bot kiye la** - Checke sim on.\n"
-        "4. **gg / ggs** - Mwen reponn GG back.\n"
-        "5. **sak pase / s ak pase / sakpase** - Map reponn map boule.\n"
-        "6. **bot sak gen la** - Bot reponn: {username}, poze e ou?\n"
-        "7. **bot clean [amount]** - Efase yon kantite mesaj espesifik (ex: bot clean 50).\n"
-        "8. **bot wipe** - Efase tout mesaj nan chanèl la san risk de rate limit.\n"
-        "9. **bot send [message] on [channel_name]** - Voye yon mesaj nan yon chanèl espesifik.\n"
-        "10. **bot whoslive** - Checke ki moun ki ap viv sou TikTok oswa Twitch.\n"
-        "11. **bot create_poll [channel_name] [role_name] [question]** - Kreye yon sondaj ak wòl espesifik pou moun ki vote 'wi'.\n"
-        "12. **bot assign_poll_role** - Bay wòl sondaj la pou moun ki vote 'wi'.\n"
-        "13. **bot create_role [role_name]** - Kreye yon nouvo wòl ak yon koulè owaza.\n"
-        "14. **bot assign_role [@user] [role_name]** - Bay yon wòl espesifik a yon itilizatè.\n"
-    )
+# Last yes/no poll per server, saved so it survives restarts.
+POLLS_FILE = os.path.join(os.path.dirname(__file__), "polls.json")
+role_polls = _load_json_dict(POLLS_FILE)
 
 
 @bot.command(name="create_poll")
 @commands.has_permissions(manage_roles=True)
-async def create_poll(ctx, channel_name: str, role_name: str, *, question: str):
-    """
-    Create a poll in a specified channel.
-    Example: bot create_poll group-chat FIFA "Do you play FIFA?"
-    """
-    channel = nextcord.utils.get(ctx.guild.channels, name=channel_name)
-    
-    if not channel:
-        await ctx.send(f"**Mwen pa ka jwenn chanèl '{channel_name}'**")
+async def create_poll(ctx, channel: nextcord.TextChannel, role_name: str, *, question: str):
+    """Yes/no poll that can grant a role. Example: bot create_poll group-chat FIFA Do you play FIFA?"""
+    role = nextcord.utils.get(ctx.guild.roles, name=role_name)
+    problem = role_assignment_problem(ctx, role) if role else "Create that role first with `bot create_role`."
+    if problem:
+        await ctx.send(problem)
         return
-
-    message = await channel.send(f"📊 **Poll:** {question}\nReact with ✅ for Yes or ❌ for No.")
-    await message.add_reaction("✅")
-    await message.add_reaction("❌")
-
-    # Store poll data for tracking
-    bot.poll_message_id = message.id
-    bot.poll_channel_id = channel.id
-    bot.poll_question = question
-    bot.poll_yes_responses = set()  # To store users who responded with "yes"
-    bot.poll_role_name = role_name  # The role to assign later
-
-@bot.event
-async def on_reaction_add(reaction, user):
-    if user.bot or reaction.message.id != getattr(bot, "poll_message_id", None):
+    author_perms = channel.permissions_for(ctx.author)
+    if not (author_perms.view_channel and author_perms.send_messages):
+        await ctx.send("You can't post in that channel.")
         return
+    poll = await channel.send(f"📊 **Poll:** {question[:1800]}\nReact with ✅ for Yes or ❌ for No.")
+    for mark in ("✅", "❌"):
+        await poll.add_reaction(mark)
+    role_polls[str(ctx.guild.id)] = {"message_id": poll.id, "channel_id": channel.id, "role_id": role.id}
+    _atomic_json_save(POLLS_FILE, role_polls)
+    await ctx.send(f"Poll posted in {channel.mention}. Later, `bot assign_poll_role` gives the role to ✅ voters.")
 
-    if reaction.emoji == "✅":
-        bot.poll_yes_responses.add(user.id)
-    elif reaction.emoji == "❌":
-        bot.poll_yes_responses.discard(user.id)
 
 @bot.command(name="assign_poll_role")
 @commands.has_permissions(manage_roles=True)
+@commands.bot_has_permissions(manage_roles=True)
 async def assign_poll_role(ctx):
-    """
-    Assigns the specified role to all users who responded "yes" to the last poll.
-    """
-    role_name = bot.poll_role_name
-    successful_assignments = 0
+    """Give the poll's role to everyone who reacted ✅ (read from Discord, not memory)."""
+    saved = role_polls.get(str(ctx.guild.id))
+    channel = ctx.guild.get_channel(saved["channel_id"]) if saved else None
+    role = ctx.guild.get_role(saved["role_id"]) if saved else None
+    if not channel or not role:
+        await ctx.send("No poll to use. Start one with `bot create_poll CHANNEL ROLE QUESTION`.")
+        return
+    # Without this, Manage Roles alone could hand out a role above the caller's own.
+    problem = role_assignment_problem(ctx, role)
+    if problem:
+        await ctx.send(problem)
+        return
+    try:
+        poll = await channel.fetch_message(saved["message_id"])
+    except nextcord.NotFound:
+        await ctx.send("That poll was deleted.")
+        return
+    given = 0
+    for reaction in poll.reactions:
+        if str(reaction.emoji) != "✅":
+            continue
+        async for user in reaction.users():
+            member = ctx.guild.get_member(user.id)
+            if member and not member.bot and role not in member.roles:
+                await member.add_roles(role, reason=f"Poll role, requested by {ctx.author}")
+                given += 1
+    await ctx.send(f"Gave **{nextcord.utils.escape_markdown(role.name)}** to {given} member(s).")
 
-    for member_id in bot.poll_yes_responses:
-        member = ctx.guild.get_member(member_id)
-        if member:
-            # Reusing your existing assign_role function
-            await assign_role(ctx, member=member, role_name=role_name)
-            successful_assignments += 1
-
-    await ctx.send(f"**Wòl '{role_name}' te ajoute pou {successful_assignments} moun.**")
-    bot.poll_yes_responses.clear()
 
 @bot.command(name="invite")
 async def invite_cmd(ctx):
-    """Invite link in DMs; redirect to admin in server channels."""
-    if ctx.guild:
-        # Server channel — don't post link publicly
-        await ctx.send(
-            "🔒 Lyen envitasyon an pa disponib nan chanèl piblik.\n"
-            "Mande yon admin sèvè, oswa voye m yon DM pou jwenn lyen an! 😄"
-        )
-    else:
-        await ctx.send(
-            f"👋 **Ou vle ajoute SideBot nan pwòp sèvè pa w?**\n"
-            f"Klike sou lyen sa a pou invite m:\n{INVITE_URL}"
-        )
+    """Invite link in DMs only."""
+    await ctx.send(SERVER_INVITE_REPLY if ctx.guild else invite_text())
+
+
+def parse_send(text):
+    """Split 'hello everyone on general' into message and channel name."""
+    match = re.fullmatch(r"(.+)\s+(?:on|to)\s+(?:<#(\d+)>|#?(\S+))", text.strip(), flags=re.I | re.S)
+    if not match:
+        return None
+    message = match.group(1).strip()
+    if len(message) > 1 and message[0] == message[-1] == '"':
+        message = message[1:-1]
+    return message, match.group(2) or match.group(3)
+
 
 @bot.command(name="send")
 @commands.has_permissions(manage_messages=True)
-async def send(ctx, message: str, *, channel_name: str):
-    """
-    Usage:
-    - bot send "Hello everyone!" on general
-    - bot send "Live stream starting now!" on announcements
-    """
-    # Remove 'on' or 'to' from the channel name if present
-    if channel_name.lower().startswith("on "):
-        channel_name = channel_name[3:]
-    elif channel_name.lower().startswith("to "):
-        channel_name = channel_name[3:]
-
-    # Find the target channel
-    target_channel = nextcord.utils.get(ctx.guild.channels, name=channel_name.strip())
-
-    if not target_channel:
-        await ctx.send(f"**Mwen pa ka jwenn chanèl '{channel_name}'**")
+async def send(ctx, *, text: str):
+    """bot send Stream starting now! on announcements"""
+    parsed = parse_send(text)
+    if not parsed:
+        await ctx.send("Usage: `bot send Hello everyone on general`")
         return
-
-    # Send the formatted message
-    try:
-        await target_channel.send(message)
-        await ctx.send(f"**Mesaj voye nan chanèl {target_channel.mention} avèk siksè!**")
-    except Exception as e:
-        await ctx.send(f"**Gen yon erè pandan mwen tap voye mesaj la: {e}**")
+    body, name = parsed
+    target = ctx.guild.get_channel(int(name)) if name.isdigit() else None
+    target = target or find_text_channel(ctx.guild, name)
+    if not isinstance(target, nextcord.TextChannel):
+        await ctx.send("I can't find that text channel.")
+        return
+    perms = target.permissions_for(ctx.author)
+    if not (perms.view_channel and perms.send_messages):
+        await ctx.send("You can't post in that channel, so I won't either.")
+        return
+    await target.send(body[:2000])
+    await ctx.send(f"Sent to {target.mention}.")
 
 
 @bot.command(name="join")
 async def join_voice(ctx, *, channel_name: str = ""):
     """Join a voice channel by name. Usage: bot join general  /  bot join party"""
-    # If caller is already in a voice channel and no name given, join theirs
-    if not channel_name and ctx.author.voice:
-        channel = ctx.author.voice.channel
+    if not ctx.guild:
+        return
+    # No name given: join the caller's channel, or explain. An empty name would
+    # otherwise match the first voice channel in the server.
+    if not channel_name:
+        channel = ctx.author.voice.channel if ctx.author.voice else None
     else:
         # Search voice channels (case-insensitive, partial match)
         channel = nextcord.utils.find(
@@ -4607,11 +4900,9 @@ async def join_voice(ctx, *, channel_name: str = ""):
 
     if not channel:
         if channel_name:
-            await ctx.send(f"**Mwen pa ka jwenn chanèl vwa '{channel_name}'.** 🔇\n"
-                           f"Verifye non chanèl la epi eseye ankò.")
+            await ctx.send(f"I can't find a voice channel named **{nextcord.utils.escape_markdown(channel_name)}**. 🔇")
         else:
-            await ctx.send("**Antre nan yon chanèl vwa ou menm an premye, "
-                           "oswa ekri `bot join [non chanèl]`.**")
+            await ctx.send("Join a voice channel first, or tell me which one: `bot join general`.")
         return
 
     # Leave current channel first if already connected in this guild
@@ -4621,150 +4912,39 @@ async def join_voice(ctx, *, channel_name: str = ""):
     try:
         await channel.connect()
         add_event(f"🎙️ Joined voice: #{channel.name} (req by {ctx.author.display_name})")
-        await ctx.send(f"**Mwen antre nan 🔊 {channel.name}!** 🎙️")
-    except nextcord.errors.ClientException as e:
-        await ctx.send(f"**Mwen pa ka antre nan chanèl la:** {e}")
+        await ctx.send(f"Joined 🔊 **{channel.name}**! 🎙️")
     except Exception as e:
-        await ctx.send(f"**Erè:** {e}")
+        # Some voice errors have no message, which used to print a bare "Erè:".
+        print(f"[voice] join failed: {type(e).__name__}: {e}")
+        await ctx.send(f"I couldn't stay in that voice channel ({type(e).__name__}).")
 
 
 @bot.command(name="leave")
 async def leave_voice(ctx):
     """Leave the current voice channel. Usage: bot leave"""
     if not ctx.voice_client:
-        await ctx.send("**Mwen pa nan okenn chanèl vwa kounye a.** 🔇")
+        await ctx.send("I'm not in a voice channel. 🔇")
         return
 
     channel_name = ctx.voice_client.channel.name
     await ctx.voice_client.disconnect()
     add_event(f"🔇 Left voice: #{channel_name} (req by {ctx.author.display_name})")
-    await ctx.send(f"**Mwen kite 🔊 {channel_name}.** 👋")
+    await ctx.send(f"Left 🔊 **{channel_name}**. 👋")
 
 
-def _run_tests():
-    """Three-stage pipeline test. Run with: python bot.py --test"""
-    print("\n" + "=" * 60)
-    print("SIDEBOT PIPELINE TEST  (Stage 0: cmd | Stage 1: casual | Stage 2: AI)")
-    print("=" * 60)
+def main():
+    if not DISCORD_TOKEN:
+        print("ERROR: DISCORD_TOKEN is missing. Set it in GitHub Actions secrets.")
+        return 1
+    print("Starting bot...")
+    try:
+        bot.run(DISCORD_TOKEN)
+    except Exception as exc:
+        # Exit non-zero so the supervisor knows this was a crash.
+        print(f"ERROR: bot stopped: {type(exc).__name__}: {exc}")
+        return 1
+    return 0
 
-    # Clear all history before tests so results are deterministic
-    ai_conversations.clear()
-    print("  [history cleared]")
-
-    def run_stage(text, user_id=0, context="server"):
-        # Stage 0
-        if is_command_text(text):
-            s = text.lower().strip()
-            for pfx in ("bot ", "side bot ", "!"):
-                if s.startswith(pfx):
-                    s = s[len(pfx):]
-                    break
-            cmd = s.split()[0] if s.split() else text
-            if context == "dm":
-                print(f"  [STAGE 0 – COMMAND/DM]  '{cmd}' → blocked (server-only) ✓")
-            else:
-                print(f"  [STAGE 0 – COMMAND]  '{cmd}' → handler (not AI) ✓")
-            return
-        # Stage 1
-        cr = casual_match(text)
-        if cr:
-            if is_invite_response(cr) and context == "server":
-                print(f"  [STAGE 1 – INVITE BLOCKED]  🔒 redirect to admin/DM ✓")
-            else:
-                dm_flag = (context == "dm")
-                resolved = resolve_reply(cr, dm=dm_flag)
-                print(f"  [STAGE 1 – FAST PATH]  {resolved[:120]}")
-            return
-        # Stage 2
-        print(f"  [STAGE 2 – GROQ AI]  context={context}")
-        try:
-            reply = get_ai_response(user_id, text, context)
-            print(f"  Reply: {reply}")
-        except Exception:
-            print(f"  ERROR: {traceback.format_exc()}")
-
-    print("\n── Core test cases (from prompt) ────────────────────────")
-    for text, note, ctx in [
-        ("bot whoslive",       "Stage 0: command, not AI",                    "server"),
-        ("bot join",           "Stage 0: DM → server-only message",           "dm"),
-        ("sak pase",           "Stage 1: casual fast-path, no Groq (server)", "server"),
-        ("sak pase",           "Stage 1: casual fast-path, no Groq (DM)",     "dm"),
-        ("What's up?",         "Stage 2: English reply, not forced Creole",   "dm"),
-        ("What time is it",    "Stage 2: AI reply backed by datetime tool",   "dm"),
-        ("how do I add you",   "Invite: server → redirect to admin/DM",       "server"),
-        ("invite link",        "Invite: DM → clean link shown",               "dm"),
-    ]:
-        print(f"\n→ '{text}'  [{ctx}]  ({note})")
-        run_stage(text, user_id=1, context=ctx)
-
-    print("\n── History isolation check ──────────────────────────────")
-    dm_key     = "dm_42"
-    server_key = "server_42"
-    get_ai_response(42, "remember this: DM secret", "dm")
-    get_ai_response(42, "what did I just tell you?", "server")
-    dm_hist     = ai_conversations.get(dm_key, [])
-    server_hist = ai_conversations.get(server_key, [])
-    dm_ok     = any("DM secret" in m["content"] for m in dm_hist)
-    server_ok = not any("DM secret" in m["content"] for m in server_hist)
-    print(f"  DM history has 'DM secret':     {dm_ok}  {'✅' if dm_ok else '❌'}")
-    print(f"  Server history missing it:       {server_ok}  {'✅' if server_ok else '❌'}")
-    ai_conversations.clear()
-
-    print("\n── Additional routing checks ────────────────────────────")
-    for text, note, ctx in [
-        ("kijan ou ye monchè",   "casual fast-path",           "server"),
-        ("ggs",                  "casual — ggs not gg",        "server"),
-        ("bot clean 10",         "command — not AI",           "server"),
-        ("bot create_role test", "command — not AI",           "server"),
-        ("help",                 "command list, no invite URL","server"),
-        ("help",                 "command list WITH invite URL","dm"),
-        ("how do I invite you",  "invite — DM shows link",     "dm"),
-    ]:
-        print(f"\n→ '{text}'  [{ctx}]  ({note})")
-        run_stage(text, user_id=2, context=ctx)
-
-    print("\n── is_command_text() checks ─────────────────────────────")
-    checks = [
-        ("bot whoslive",    True),
-        ("bot clean 5",     True),
-        ("bot kiye la",     True),
-        ("whoslive",        True),
-        ("sak pase",        False),
-        ("what time is it", False),
-        ("help",            False),
-    ]
-    all_ok = True
-    for text, expected in checks:
-        got = is_command_text(text)
-        ok = "✅" if got == expected else "❌"
-        if got != expected:
-            all_ok = False
-        print(f"  {ok}  is_command_text({text!r}) = {got}  (expected {expected})")
-    if all_ok:
-        print("  All checks passed.")
-
-    print("\n── Onboarding guard ─────────────────────────────────────")
-    FAKE_ID = 9876
-    onboarding_state[FAKE_ID] = {"step": "reason", "data": {}, "guild_id": 0}
-    print(f"  User {FAKE_ID} in onboarding_state → pipeline skipped ✓")
-    del onboarding_state[FAKE_ID]
-
-    print("\n── Invite URL format check ──────────────────────────────")
-    assert f"client_id={CLIENT_ID}" in INVITE_URL, "❌ client_id missing"
-    assert "scope=bot" in INVITE_URL, "❌ scope missing"
-    assert str(PERMISSIONS) in INVITE_URL, "❌ permissions missing"
-    print(f"  ✅  {INVITE_URL}")
-
-    print("\n" + "=" * 60)
 
 if __name__ == "__main__":
-    if "--test" in sys.argv:
-        _run_tests()
-    else:
-        try:
-            print("Starting bot...")
-            if not DISCORD_TOKEN:
-                raise RuntimeError("DISCORD_TOKEN is missing. Set it in GitHub Actions secrets.")
-            bot.run(DISCORD_TOKEN)
-        except Exception as e:
-            print(f"ERROR starting bot: {e}")
+    sys.exit(main())

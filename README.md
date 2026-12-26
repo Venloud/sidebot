@@ -1,8 +1,12 @@
-# SideBot private GitHub setup
+# SideBot
 
-1. Create a **private** GitHub repository and upload the contents of this folder to its root. Do not upload the original source ZIP or its `.git` directory.
-2. In the repo, open **Settings > Secrets and variables > Actions > New repository secret**. Add the required `DISCORD_TOKEN`. Also add `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET`, `YOUTUBE_API_KEY`, `GROQ_API_KEY`, `DASHBOARD_PASSWORD`, and `SESSION_SECRET` if you use those features.
-3. Open **Actions > SideBot Discord > Run workflow** to launch immediately. Scheduled runs use UTC at 00:00, 06:00, 12:00, and 18:00.
+Discord bot for The 509. Policies: [Terms of Service](docs/TERMS_OF_SERVICE.md) and [Privacy Policy](docs/PRIVACY_POLICY.md). Latest review: [December 2026 audit](docs/AUDIT_2026-12-26.md).
+
+## Setup on GitHub Actions
+
+1. Create a GitHub repository and upload the contents of this folder to its root. Do not upload the original source ZIP or its `.git` directory.
+2. In the repo, open **Settings > Secrets and variables > Actions > New repository secret**. Add the required `DISCORD_TOKEN`. Add `GROQ_API_KEY` for AI chat, and `DASHBOARD_PASSWORD` plus `SESSION_SECRET` for the monitor. Optional repository **variables**: `HOME_GUILD_ID` (your server ID; by default any server with 509 in its name is home), `GROQ_MODEL`, `WELCOME_ROLE_NAME`. Twitch and YouTube keys are not needed.
+3. Open **Actions > SideBot Discord > Run workflow** to launch immediately. Scheduled runs are requested twice an hour; only one runs at a time.
 4. Make sure **Message Content**, **Server Members**, and **Presence** privileged intents are enabled in Discord Developer Portal for this bot.
 
 **Limitations**: GitHub-hosted Actions are temporary, not a supported always-on bot host. Each run lasts up to about 5 hours 45 minutes, leaving gaps. Scheduled runs can be delayed or disabled by GitHub. State is restored/saved via Actions cache, which is not durable storage and can be evicted. An external database or an always-on VPS is required for reliable 24/7 hosting and persistent state. Flask's dashboard is not publicly accessible on GitHub-hosted runners. This workflow is suitable for testing, not dependable permanent hosting.
@@ -14,7 +18,7 @@ Never commit bot tokens or the original `.env`; if the uploaded archive containe
 
 - Use `bot ping` to check gateway latency and whether the live monitor is running.
 - New members no longer automatically receive every assignable role. To assign a safe welcome role, set repository **Settings > Secrets and variables > Actions > Variables > New repository variable** named `WELCOME_ROLE_NAME` to the exact name of the role. Leave unset for onboarding without automatic roles.
-- Live checks now occur every 5 minutes, with HTTP timeouts for Twitch calls.
+- Live checks run every 10 minutes.
 - Discord reconnects no longer restart an already active monitoring task or Flask server.
 - The workflow checks Python syntax before installing dependencies and starting the bot.
 
@@ -27,9 +31,9 @@ Members can post their YouTube channel, TikTok profile, Twitch channel, or Insta
 
 ## Live notifications for community accounts
 
-Create a text channel named `notifications`, `notification`, or `live-notifications` (falls back to `live`). When members share supported YouTube, Twitch, or TikTok profile URLs in `self-promote`, SideBot remembers their profile per server and checks whether they are streaming. Existing manually tracked Twitch and TikTok names still work. Alerts say `Hey, NAME is live on PLATFORM!` with the stream link. A notification is sent once per observed live session. Live checks occur every 10 minutes, with YouTube limited to hourly checks per saved channel.
+Create a text channel named `live-notifications` (also accepted: `notifications`, `notification`, `live-alerts`, `live`; emoji and separators in the name are fine). Without one, no alerts are sent, and `bot ping` says so. When members share supported YouTube, Twitch, or TikTok profile URLs in `self-promote`, SideBot remembers their profile per server and checks whether they are streaming. Existing manually tracked Twitch and TikTok names still work. Alerts say `Hey, NAME is live on PLATFORM!` with the stream link. A notification is sent once per observed live session. Live checks occur every 10 minutes.
 
-**YouTube setup:** Enable YouTube Data API v3 in Google Cloud, then add the `YOUTUBE_API_KEY` repository secret under GitHub Actions. The bot uses official `channels.list` handle resolution and `search.list?eventType=live`; YouTube search calls have a daily quota, so many tracked channels can exceed it. If the API key is missing, YouTube notifications are skipped, without affecting Twitch or TikTok. Channel URLs using `/@handle` and `/channel/UC...` are supported.
+No API keys are needed: SideBot reads the public channel pages. A member can remove a wrong link with `bot unlink PLATFORM`.
 
 **Caveats:** Live notifications start after new links are posted, historical channel messages are not automatically imported. GitHub Actions runners are intermittent; checks and notifications do not run when the runner is stopped, and cache eviction can lose saved profiles and alert state. TikTok web detection is unofficial and may be affected by site changes.
 
@@ -45,9 +49,11 @@ XP data is stored locally in `SideBot/xp_scores.json` and saved through GitHub A
 
 ## Automatic code updates during a GitHub Actions run
 
-The workflow now launches `scripts/live_runner.py`. It checks the private repository's `main` branch every 60 seconds. When a new commit changes SideBot code, the supervisor validates the new Python syntax, stops the bot process, updates its checkout, and starts the bot again within the **same** Actions job. Non-code changes do not restart the bot. Changes to `requirements.txt` install dependencies before switching.
+The workflow launches `scripts/live_runner.py`, which checks `main` every 60 seconds. When a commit changes SideBot code it compiles the new Python, restarts the bot in the same job, and **rolls back** if the new code crashes within 90 seconds. It also restarts the bot after a crash and saves member data every 5 minutes.
 
-This is **not zero downtime**: Python must restart to load new definitions and Discord briefly disconnects. The GitHub Actions job itself remains active. The existing running job will not gain this capability until the next job starts with the updated workflow. The standard six-hour GitHub runner limit, scheduled gaps, and limitations of Actions cache remain. In-memory values reset on bot restart, while saved JSON state on disk remains for the new process.
+Files edited from Discord (`resource_links.json`, `custom_commands.json`) are no longer tracked, so updates can't erase them. Their starting values are in `SideBot/defaults/`.
+
+Run the tests with `python -m pytest tests` (offline, no token needed).
 
 
 ## Visual rank cards
@@ -100,7 +106,7 @@ Members with **Manage Roles** permission can create roles and specify a safe sub
 
 ## Welcome channel automation
 
-On startup, SideBot posts and pins one server guide in `#welcome` containing the 509 channel directory, rules, rank names, bot commands and day-one access information. It checks for an existing guide to avoid reposting on most restarts. Every six hours it deletes up to 250 unpinned messages older than three days from `#welcome` only, preserving other pinned posts and the bot's guide. Requires View Channel, Read Message History, Send Messages, and Manage Messages in `#welcome`. The normal new-member welcome post and onboarding DM still run.
+On startup, SideBot posts and pins one server guide in `#welcome` containing the 509 channel directory, rules, rank names, bot commands and day-one access information. It checks for an existing guide to avoid reposting on most restarts. Every 15 minutes it deletes all unpinned messages in `#welcome`, keeping pinned posts and the guide. This, the guide and the channel topics apply **only to The 509**, never to other servers. Requires View Channel, Read Message History, Send Messages, and Manage Messages in `#welcome`. The normal new-member welcome post and onboarding DM still run.
 
 
 ## Clearing messages and rank-role monitoring
@@ -119,9 +125,9 @@ SideBot checks the GamerPower API every two hours for active full-game giveaways
 
 The Dyno website-command replacement is available via `bot links`, `bot anime`, `bot movies`, `bot football`, `bot manga`, `bot music`, `bot clips`, and `bot games`. The same commands also work with the existing `!` prefix, e.g. `!anime`. The previous standalone `509website` trigger is unchanged.
 
-Edit links without a code commit by using `bot links set CATEGORY HTTPS_URL`; remove them with `bot links remove CATEGORY`. Only members with Manage Server permission can edit links. URLs must use HTTPS. Links are saved in `SideBot/resource_links.json` and carried through the GitHub Actions state cache during normal workflow handoffs.
+Edit links without a code commit by using `bot links set CATEGORY HTTPS_URL`; remove them with `bot links remove CATEGORY`. Only members with Manage Server permission **in The 509** can edit links. URLs must use HTTPS. Links are saved in `SideBot/resource_links.json` and carried through the GitHub Actions state cache during normal workflow handoffs.
 
-Default configured entries: `movies` points to FMHY video streaming aggregators; `football` points to FMHY live sports. The categories `anime`, `manga`, `music`, `clips`, and `games` deliberately have no URL until the server owner specifies approved resources. SideBot does not auto-search or invent sources. Existing links and the command changes require live verification after the bot reloads. Slash-command registration has not yet been implemented.
+Default configured entries: `movies` points to FMHY video streaming aggregators; `football` points to FMHY live sports. The categories `anime`, `manga`, `music`, `clips`, and `games` deliberately have no URL until the server owner specifies approved resources. SideBot does not auto-search or invent sources. Existing links and the command changes require live verification after the bot reloads. Slash versions exist for every category.
 
 
 ## 509 prefix and quiet commands
@@ -148,10 +154,10 @@ Definitions are stored in `SideBot/custom_commands.json` with normal GitHub Acti
 
 ## Completed 509 migration features
 
-- **One-time secret voice access**: admins run `509 vault setup #voice-channel`, then set the password privately in SideBot DMs with `509 vault set SERVER_ID PASSWORD`. Members use **`/vault`**. Access expires after five minutes if unused and is removed immediately when the member leaves, switches away from, or disconnects from the configured Vault voice channel. Passwords are stored only as salted PBKDF2 hashes.
+- **One-time secret voice access**: admins run `509 vault setup #voice-channel`, then set the password privately in SideBot DMs with `509 vault set SERVER_ID PASSWORD`. Members send **`509vault`** to get a six-digit code by DM, then post it in the server. Access expires after five minutes if unused and is removed immediately when the member leaves, switches away from, or disconnects from the configured Vault voice channel. Passwords are stored only as salted PBKDF2 hashes.
 - **509 badges/accolades**: every member displays the universal **🇭🇹 The 509** badge. Rare special badges can be granted with `509 badge grant @member CODE`, removed with `509 badge remove @member CODE`, and viewed with `/badges`.
 - **Rank cards**: `/rank` and `/profile` include XP, rank, server placement, SideBot-tracked message count, server join month/year, and badge text.
-- **Slash commands**: member-facing commands include `/rank`, `/profile`, `/leaderboard`, `/freegames`, `/links`, all configured resource commands, `/badges`, and `/vault`.
+- **Slash commands**: member-facing commands include `/rank`, `/profile`, `/leaderboard`, `/freegames`, `/links`, all configured resource commands, `/badges`, `/equipbadge`, and `/help`.
 - **Free-game lookup**: `/freegames` shows currently active full-game giveaways from the same GamerPower source used by the automatic `#free-games` watcher.
 - **Invite permissions**: the generated install link now requests the specific permissions required by currently implemented moderation, channel, role, thread, event, rank-card and voice features. Do not grant Administrator.
 - **Host compatibility**: the Flask monitor respects the host-provided `PORT` variable, defaulting to 5000.
@@ -188,7 +194,7 @@ Equipped selections are persisted in `SideBot/equipped_rank_badges.json`.
 
 ## Command output channel routing
 
-Prefix commands can be invoked from any text channel. SideBot attempts to delete the invoking message (requires Manage Messages), then sends the result to the designated channel. `509 create poll cold shower,hott shower` or `bot create poll cold shower | hott shower` posts a poll with numbered reactions to `#polls`. `509 rank`, `bot rank`, `509 leaderboard`, `509 top`, and `509 ranks` send output to `#leaderboard`. Destination channels must exist and allow SideBot to view/post messages; failures are not silently redirected to the wrong channel. This behavior applies to **prefix text commands**; slash command routing is separate. Normal posts in `#polls` / `#leaderboard` should not be erased by the silent-mode response timer. Additional commands can be assigned destinations later.
+SideBot deletes the invoking message (needs Manage Messages) and sends some results to a dedicated channel: `create poll` to `#polls`; `rank`, `ranks` and `leaderboard` to `#leaderboard`. If that channel is missing or SideBot can't post there, the result appears where the command was typed. This applies to text commands, not slash commands.
 
 
 ## Native Discord rank icons

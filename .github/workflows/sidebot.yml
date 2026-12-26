@@ -37,28 +37,17 @@ jobs:
         env:
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
           WELCOME_ROLE_NAME: ${{ vars.WELCOME_ROLE_NAME }}
-          TWITCH_CLIENT_ID: ${{ secrets.TWITCH_CLIENT_ID }}
-          TWITCH_CLIENT_SECRET: ${{ secrets.TWITCH_CLIENT_SECRET }}
+          HOME_GUILD_ID: ${{ vars.HOME_GUILD_ID }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+          GROQ_MODEL: ${{ vars.GROQ_MODEL }}
           DASHBOARD_PASSWORD: ${{ secrets.DASHBOARD_PASSWORD }}
           SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
           PYTHONUNBUFFERED: "1"
         shell: bash
         run: |
           test -n "$DISCORD_TOKEN" || { echo 'Missing DISCORD_TOKEN secret'; exit 1; }
-          mkdir -p .state
-          for file in announced_live.json member_profiles.json tiktok_users.txt twitch_users.txt social_links.json xp_scores.json dayone_access.json free_games_seen.json resource_links.json custom_commands.json welcome_join_receipts.json onboarding_state.json message_counts.json badges.json equipped_rank_badges.json vault_access.json; do
-            if [ -f ".state/$file" ]; then cp ".state/$file" "SideBot/$file"; fi
-          done
-          set +e
+          # Restores .state, saves it every 5 minutes, and restarts the bot if it crashes.
           python -u scripts/live_runner.py
-          status=$?
-          set -e
-          for file in announced_live.json member_profiles.json tiktok_users.txt twitch_users.txt social_links.json xp_scores.json dayone_access.json free_games_seen.json resource_links.json custom_commands.json welcome_join_receipts.json onboarding_state.json message_counts.json badges.json equipped_rank_badges.json vault_access.json; do
-            if [ -f "SideBot/$file" ]; then cp "SideBot/$file" ".state/$file"; fi
-          done
-          if [ "$status" -ne 0 ] && [ "$status" -ne 124 ]; then exit "$status"; fi
       - name: Save state for next run
         if: always()
         uses: actions/cache/save@v4
