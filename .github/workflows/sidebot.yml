@@ -54,3 +54,19 @@ jobs:
         with:
           path: .state
           key: sidebot-state-${{ github.run_id }}
+
+  # Schedules can start hours late, so a normal run queues its replacement itself.
+  # Skipped after a failure or a manual cancel: that prevents a crash loop, and
+  # cancelling a run still stops the bot. The schedule above remains the backup.
+  queue-next:
+    needs: run
+    if: success()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Queue the next SideBot run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run sidebot.yml --repo "$GITHUB_REPOSITORY" --ref main
