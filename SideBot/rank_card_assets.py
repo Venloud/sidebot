@@ -20,8 +20,18 @@ def render_asset_rank_card(display_name, avatar_bytes, xp, placement,
     chosen = equipped_rank_number or number
     if not isinstance(chosen, int) or not 1 <= chosen <= 8:
         chosen = number
-    badge_files = sorted((ASSETS / "badges").glob(f"rank_{chosen:02d}_*.png"))
-    if not badge_files:
+
+    def load_badge(rank_number, size):
+        files = sorted((ASSETS / "badges").glob(f"rank_{rank_number:02d}_*.png"))
+        if not files:
+            return None
+        image = Image.open(files[0]).convert("RGBA")
+        image.thumbnail((size, size), Image.Resampling.LANCZOS)
+        return image
+
+    # Large badge = real XP rank. The equipped badge sits beside the name.
+    badge = load_badge(number, 204)
+    if badge is None:
         return None
     canvas = Image.open(bg).convert("RGBA")
     if canvas.size != (2172, 724):
@@ -34,7 +44,7 @@ def render_asset_rank_card(display_name, avatar_bytes, xp, placement,
         try:
             return ImageFont.truetype(fpath, sz)
         except OSError:
-            return ImageFont.load_default()
+            return ImageFont.load_default(size=sz)
     # Original reference contains empty slots on 2172x724 background.
     # Avatar frame interior approximately x=113..432,y=128..418.
     try:
@@ -46,8 +56,6 @@ def render_asset_rank_card(display_name, avatar_bytes, xp, placement,
     except (OSError, ValueError, TypeError):
         pass
     # Badge placement overlays the empty shield slot.
-    badge = Image.open(badge_files[0]).convert("RGBA")
-    badge.thumbnail((204,204), Image.Resampling.LANCZOS)
     canvas.alpha_composite(badge, (580 - badge.width//2, 334 - badge.height//2))
     # Fit username and rank text without overlapping neighboring regions.
     def fitted(txt, limit, size):
@@ -55,7 +63,13 @@ def render_asset_rank_card(display_name, avatar_bytes, xp, placement,
         while size > 22 and draw.textbbox((0,0), txt, font=font(size))[2] > limit:
             size -= 2
         return font(size)
-    draw.text((495,102), str(display_name)[:42], font=fitted(display_name,720,52), fill=white)
+    shown_name = str(display_name)[:42]
+    name_font = fitted(shown_name,640,52)
+    draw.text((495,102), shown_name, font=name_font, fill=white)
+    equipped = load_badge(chosen, 96)
+    if equipped is not None:
+        name_end = int(draw.textbbox((495,102), shown_name, font=name_font)[2])
+        canvas.alpha_composite(equipped, (name_end + 20, 132 - equipped.height//2))
     draw.text((2065,68), f"#{placement}",font=font(58),anchor="ra",fill=white)
     draw.text((705,260),"RANK",font=font(30),fill=muted)
     draw.text((705,304),name,font=fitted(name,475,54),fill=white)

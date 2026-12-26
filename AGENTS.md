@@ -67,7 +67,9 @@ When adding a resource category, update RESOURCE_CATEGORIES, prefix registration
 
 The bot includes restricted Dyno-style custom commands and normal SideBot commands.
 
-When adding a new prefix command, also update _REGISTERED_COMMANDS. Otherwise a mention such as @SideBot command may fall through to the AI pipeline.
+Commands are detected from nextcord's registry. When adding a prefix command, also add it to HELP_SECTIONS (a test checks this), and to DM_COMMANDS if it works in DMs.
+
+Use per_user / per_guild for cooldowns, never commands.BucketType: nextcord 3.2 raises TypeError for it. Change command output in the before_invoke hook, not on_command, which only gets a copy of the context.
 
 Prefer slash commands for member-facing features while retaining legacy prefixes for compatibility unless explicitly removed.
 
@@ -106,11 +108,15 @@ Production should use an always-on host/container/VPS with persistent storage. T
 
 Never commit bot tokens, API secrets, dashboard passwords, session secrets, or Vault passwords.
 
-Avoid logging sensitive DM/password payloads.
+Never log message text, AI prompts or DM/password payloads. The repository is public, so workflow logs are public too.
+
+Server-wide edits (welcome wipe, topics, shared links) must check is_home_guild: SideBot can be invited to other servers.
 
 ## Before merging
 
-1. Compile Python.
+Merging to main deploys to the running bot within about a minute.
+
+1. Compile Python and run `python -m pytest tests`.
 2. Verify command and slash-command registration.
 3. Check for accidental duplicate event handlers.
 4. Check role hierarchy assumptions.

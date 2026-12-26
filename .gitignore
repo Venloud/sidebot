@@ -17,3 +17,11 @@ SideBot/message_counts.json
 SideBot/badges.json
 SideBot/vault_access.json
 SideBot/equipped_rank_badges.json
+# Live copies; the committed starting values are in SideBot/defaults/.
+SideBot/resource_links.json
+SideBot/custom_commands.json
+SideBot/polls.json
+SideBot/onboarding_state.json
+SideBot/welcome_join_receipts.json
+SideBot/*.tmp
+.pytest_cache/
